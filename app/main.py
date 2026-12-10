@@ -9,6 +9,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -61,6 +62,42 @@ def save_config(cfg):
             json.dump(cfg, f, ensure_ascii=False, indent=2)
     except Exception as e:
         log("save_config error:", e)
+
+
+def is_admin():
+    if os.name != "nt":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def needs_elevation_for_wechat():
+    """Return True if non-admin and any Weixin/WeChatAppEx process denies inject access."""
+    if os.name != "nt" or is_admin():
+        return False
+    try:
+        import psutil
+    except Exception:
+        return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    for p in psutil.process_iter(["pid", "name", "exe"]):
+        try:
+            name = (p.info.get("name") or "").lower()
+            if name not in ("weixin.exe", "wechatappex.exe"):
+                continue
+            exe = (p.info.get("exe") or "").lower()
+            if "wxwork" in exe:
+                continue
+            h = k32.OpenProcess(0x043A, False, int(p.info["pid"]))
+            if h:
+                k32.CloseHandle(h)
+            elif ctypes.get_last_error() == 5:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def clamp_rate(value, fallback=DEFAULT_RATE):
@@ -394,10 +431,23 @@ class Injector(threading.Thread):
             log("attached pid=", pid, "wmpf=", version)
         except Exception as e:
             log("attach failed pid=", pid, e)
+            err_text = str(e)
+            err_lower = err_text.lower()
+            is_perm_err = (
+                (self.psutil is not None and isinstance(e, self.psutil.AccessDenied))
+                or "unable to access process" in err_lower
+                or "access is denied" in err_lower
+                or "permission" in err_lower
+            )
             attempts = self.failed.get(pid, (0, 0.0))[0] + 1
-            delay = min(30.0, (2.0, 5.0, 15.0, 30.0)[min(attempts - 1, 3)])
+            delay = 15.0 if is_perm_err else min(30.0, (2.0, 5.0, 15.0, 30.0)[min(attempts - 1, 3)])
             self.failed[pid] = (attempts, time.time() + delay)
-            self.emit("inject_error", "注入失败 (PID %d): %s" % (pid, str(e)[:100]))
+            if is_perm_err and not is_admin():
+                self.emit("inject_perm", "微信以管理员权限运行，请关闭后右键「以管理员身份运行」启动.bat")
+            elif is_perm_err:
+                self.emit("inject_error", "注入被系统或安全软件拦截 (PID %d)，请加入白名单" % pid)
+            else:
+                self.emit("inject_error", "注入失败 (PID %d): %s" % (pid, err_text[:100]))
             try:
                 if session is not None:
                     session.detach()
@@ -771,6 +821,10 @@ class App:
                 elif kind == "inject_busy":
                     self._notice_sticky = True
                     self.detail_label.configure(text=str(data), fg="#ffd166")
+                elif kind == "inject_perm":
+                    self._notice_sticky = True
+                    self.state_label.configure(text="需要管理员权限", fg="#ff8a80")
+                    self.detail_label.configure(text=str(data), fg="#ff8a80")
                 elif kind == "inject":
                     self._notice_sticky = False
                     self._notice_until = time.monotonic() + 3.5
@@ -803,7 +857,8 @@ class App:
                 else:
                     self.detail_label.configure(text="切换剧集自动保持倍速", fg=COLORS["muted"])
         else:
-            self.state_label.configure(text="等待短剧窗口…", fg=COLORS["muted"])
+            if not self._notice_sticky:
+                self.state_label.configure(text="等待短剧窗口…", fg=COLORS["muted"])
             if show_routine_detail:
                 self.detail_label.configure(text="在微信中打开「绿泡泡短剧」；若已打开，请关闭后重开一次", fg=COLORS["muted"])
 
@@ -872,6 +927,8 @@ def _ensure_single_instance():
 
 
 def main():
+    if "--check-elevation" in sys.argv[1:]:
+        raise SystemExit(2 if needs_elevation_for_wechat() else 0)
     if not _ensure_single_instance():
         return
     root = tk.Tk()
