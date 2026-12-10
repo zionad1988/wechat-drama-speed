@@ -1,0 +1,890 @@
+# -*- coding: utf-8 -*-
+"""绿泡泡短剧倍速 - PC 微信小程序视频倍速控制器"""
+
+import ctypes
+import ctypes.wintypes as wintypes
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+
+import tkinter as tk
+from tkinter import messagebox
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG_DIR = os.path.join(ROOT, "logs")
+DATA_DIR = os.path.join(ROOT, "data")
+CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+HTTP_BASE = "http://127.0.0.1:62010"
+BRIDGE_VERSION = 2
+RATE_MIN, RATE_MAX = 0.01, 10.0
+DEFAULT_RATE = 0.0625
+FINE_STEP = 0.01
+HOTKEY_STEP = 0.1
+
+os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+_log_lock = threading.Lock()
+_log_file = None
+
+
+def log(*args):
+    global _log_file
+    text = time.strftime("%H:%M:%S ") + " ".join(str(a) for a in args)
+    with _log_lock:
+        try:
+            if _log_file is None:
+                _log_file = open(os.path.join(LOG_DIR, "app.log"), "a", encoding="utf-8", errors="replace")
+            _log_file.write(text + "\n")
+            _log_file.flush()
+        except Exception:
+            pass
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_config(cfg):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log("save_config error:", e)
+
+
+def clamp_rate(value, fallback=DEFAULT_RATE):
+    try:
+        n = float(value)
+    except Exception:
+        return fallback
+    if n != n or n in (float("inf"), float("-inf")):
+        return fallback
+    return round(max(RATE_MIN, min(RATE_MAX, n)), 4)
+
+
+def api(path, method="GET", payload=None, timeout=2.0):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(HTTP_BASE + path, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class BridgeServer:
+    def __init__(self):
+        self.proc = None
+        self.external = False
+        self.log_handle = None
+
+    def health_info(self, timeout=0.5):
+        try:
+            return api("/api/health", timeout=timeout)
+        except Exception:
+            return None
+
+    def healthy(self, timeout=0.5):
+        return self.health_info(timeout=timeout) is not None
+
+    def _stop_stale_bridge(self):
+        try:
+            import psutil
+        except Exception:
+            return False
+        stopped = False
+        target = os.path.normcase(os.path.join(ROOT, "server", "bridge.cjs"))
+        for p in psutil.process_iter(["pid", "name", "cmdline"]):
+            try:
+                name = (p.info.get("name") or "").lower()
+                if not name.startswith("node"):
+                    continue
+                cmdline = " ".join(p.info.get("cmdline") or [])
+                if target in os.path.normcase(cmdline) or "bridge.cjs" in cmdline:
+                    log("stopping outdated bridge pid=", p.info["pid"])
+                    p.terminate()
+                    stopped = True
+            except Exception:
+                pass
+        if not stopped:
+            return False
+        deadline = time.time() + 2.5
+        while time.time() < deadline:
+            if not self.healthy(0.2):
+                return True
+            time.sleep(0.1)
+        return not self.healthy(0.2)
+
+    def _close_log(self):
+        if self.log_handle:
+            try:
+                self.log_handle.close()
+            except Exception:
+                pass
+            self.log_handle = None
+
+    def start(self, init_rate=None):
+        info = self.health_info()
+        if info is not None:
+            if isinstance(info, dict) and info.get("version") == BRIDGE_VERSION:
+                self.external = True
+                log("bridge already running, reuse it")
+                return True
+            if not self._stop_stale_bridge():
+                self.external = True
+                log("outdated bridge running and could not replace, reuse it")
+                return True
+        node = shutil.which("node")
+        if not node:
+            for p in (r"C:\Program Files\nodejs\node.exe", r"C:\Program Files (x86)\nodejs\node.exe"):
+                if os.path.exists(p):
+                    node = p
+                    break
+        if not node:
+            log("node.exe not found")
+            return False
+        self.log_handle = open(os.path.join(LOG_DIR, "bridge.log"), "a", encoding="utf-8", errors="replace")
+        flags = 0
+        if os.name == "nt":
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        env = os.environ.copy()
+        if init_rate is not None:
+            env["GB_INIT_RATE"] = str(init_rate)
+        try:
+            self.proc = subprocess.Popen(
+                [node, os.path.join(ROOT, "server", "bridge.cjs")],
+                cwd=ROOT,
+                env=env,
+                stdout=self.log_handle,
+                stderr=subprocess.STDOUT,
+                creationflags=flags,
+            )
+        except Exception as e:
+            log("start bridge error:", e)
+            self._close_log()
+            return False
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if self.healthy(0.4):
+                log("bridge started pid=", self.proc.pid)
+                return True
+            if self.proc.poll() is not None:
+                log("bridge exited code=", self.proc.returncode)
+                self._close_log()
+                return False
+            time.sleep(0.25)
+        log("bridge start timeout")
+        self.stop()
+        return False
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self._close_log()
+
+
+class Injector(threading.Thread):
+    """Watch WeChatAppEx main processes and load the WMPF debug hook into each."""
+
+    def __init__(self, events, stop_event):
+        super().__init__(daemon=True)
+        self.events = events
+        self.stop_event = stop_event
+        self.sessions = {}  # pid -> (session, script)
+        self.failed = {}    # pid -> (attempts, retry_at)
+        self.frida = None
+        self.psutil = None
+
+    def emit(self, kind, text):
+        self.events.put((kind, text))
+
+    def run(self):
+        try:
+            import frida
+            import psutil
+            self.frida = frida
+            self.psutil = psutil
+        except Exception as e:
+            self.emit("inject_error", "缺少依赖: %s" % e)
+            log("import frida/psutil failed:", e)
+            return
+
+        self.emit("inject", "注入器已启动")
+        while not self.stop_event.is_set():
+            try:
+                main_pids = self.find_main_pids()
+                main_set = set(main_pids)
+                for pid in list(self.failed.keys()):
+                    if pid not in main_set:
+                        self.failed.pop(pid, None)
+                for pid in list(self.sessions.keys()):
+                    if pid not in main_set or not self.alive(pid):
+                        self.detach(pid)
+                now = time.time()
+                for pid in main_pids:
+                    if self.stop_event.is_set():
+                        break
+                    if pid in self.sessions:
+                        continue
+                    fail_info = self.failed.get(pid)
+                    if fail_info and now < fail_info[1]:
+                        continue
+                    self.attach(pid)
+            except Exception as e:
+                log("injector loop error:", e)
+            self.stop_event.wait(0.35 if not self.sessions else 1.2)
+        for pid in list(self.sessions.keys()):
+            self.detach(pid)
+
+    def alive(self, pid):
+        try:
+            p = self.psutil.Process(pid)
+            return p.is_running() and p.status() != self.psutil.STATUS_ZOMBIE
+        except Exception:
+            return False
+
+    def find_main_pids(self):
+        """Return WeChatAppEx main process pids whose parent is Weixin.exe."""
+        procs = []
+        names = {}
+        for p in self.psutil.process_iter(["pid", "name", "ppid", "exe"]):
+            try:
+                names[p.info["pid"]] = p.info["name"]
+                procs.append(p.info)
+            except Exception:
+                pass
+        out = []
+        for info in procs:
+            if (info.get("name") or "").lower() != "wechatappex.exe":
+                continue
+            parent_name = (names.get(info.get("ppid")) or "").lower()
+            exe = (info.get("exe") or "").lower()
+            if parent_name != "weixin.exe":
+                continue
+            if "wxwork" in exe:
+                continue
+            out.append(int(info["pid"]))
+        return out
+
+    def version_for(self, pid):
+        exe = self.psutil.Process(pid).exe()
+        tail = exe.split("RadiumWMPF", 1)[-1] if "RadiumWMPF" in exe else exe
+        m = re.search(r"(\d+)", tail)
+        return int(m.group(1)) if m else 0
+
+    def load_config_for(self, session, version):
+        if version <= 0:
+            raise RuntimeError("无法识别 WMPF 版本")
+        path = os.path.join(ROOT, "frida", "addresses.%d.json" % version)
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict) and cfg.get("LoadStartHookOffset"):
+                    cfg["Version"] = version
+                    return cfg
+            except Exception as e:
+                log("invalid offset cache, regenerating:", path, e)
+
+        self.emit("inject_busy", "检测到新版本 WMPF %d，正在自动适配…" % version)
+        detect_path = os.path.join(ROOT, "frida", "autodetect_win32.js")
+        with open(detect_path, "r", encoding="utf-8") as f:
+            detector = session.create_script(f.read())
+        state = {"done": False}
+
+        def on_msg(message, data):
+            payload = message.get("payload") or {}
+            if isinstance(payload, dict) and payload.get("type") == "wmpf-offsets":
+                state["cfg"] = payload.get("config")
+                state["done"] = True
+            elif isinstance(payload, dict) and payload.get("type") == "wmpf-offsets-error":
+                state["error"] = payload.get("error", "unknown")
+                state["done"] = True
+            elif message.get("type") == "error":
+                state["error"] = message.get("description", "script error")
+                state["done"] = True
+
+        detector.on("message", on_msg)
+        detector.load()
+        deadline = time.time() + 180
+        while not state["done"] and time.time() < deadline and not self.stop_event.is_set():
+            time.sleep(0.3)
+        try:
+            detector.unload()
+        except Exception:
+            pass
+        if self.stop_event.is_set():
+            raise RuntimeError("已取消自动适配")
+        if "error" in state:
+            raise RuntimeError(state["error"])
+        if "cfg" not in state:
+            raise RuntimeError("自动适配超时")
+        cfg = state["cfg"]
+        cfg["Version"] = version
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        return cfg
+
+    def attach(self, pid):
+        session = None
+        try:
+            version = self.version_for(pid)
+            session = self.frida.get_local_device().attach(pid)
+            cfg = self.load_config_for(session, version)
+            with open(os.path.join(ROOT, "frida", "hook_nofilter.js"), "r", encoding="utf-8") as f:
+                source = f.read().replace("@@CONFIG@@", json.dumps(cfg, ensure_ascii=False))
+            script = session.create_script(source)
+            hook_ready = threading.Event()
+            hook_state = {"error": None}
+
+            def on_msg(message, data):
+                if message.get("type") == "error":
+                    desc = message.get("description") or "script error"
+                    log("frida error:", desc)
+                    if not hook_ready.is_set():
+                        hook_state["error"] = desc
+                        hook_ready.set()
+                else:
+                    payload = message.get("payload")
+                    if isinstance(payload, dict):
+                        ptype = payload.get("type")
+                        if ptype == "hook-ready":
+                            hook_ready.set()
+                            return
+                        if ptype == "hook-error":
+                            hook_state["error"] = payload.get("error", "hook error")
+                            hook_ready.set()
+                            return
+                    if payload:
+                        log("frida:", payload)
+
+            script.on("message", on_msg)
+            script.load()
+            deadline = time.time() + 11.0
+            while not hook_ready.is_set() and time.time() < deadline and not self.stop_event.is_set():
+                self.stop_event.wait(0.05)
+            if self.stop_event.is_set():
+                raise RuntimeError("正在退出")
+            if not hook_ready.is_set():
+                raise RuntimeError("等待 WMPF 模块超时")
+            if hook_state["error"]:
+                raise RuntimeError(hook_state["error"])
+            self.sessions[pid] = (session, script)
+            self.failed.pop(pid, None)
+            self.emit("inject", "已注入微信进程 PID %d (WMPF %d)" % (pid, version))
+            log("attached pid=", pid, "wmpf=", version)
+        except Exception as e:
+            log("attach failed pid=", pid, e)
+            attempts = self.failed.get(pid, (0, 0.0))[0] + 1
+            delay = min(30.0, (2.0, 5.0, 15.0, 30.0)[min(attempts - 1, 3)])
+            self.failed[pid] = (attempts, time.time() + delay)
+            self.emit("inject_error", "注入失败 (PID %d): %s" % (pid, str(e)[:100]))
+            try:
+                if session is not None:
+                    session.detach()
+            except Exception:
+                pass
+
+    def detach(self, pid):
+        item = self.sessions.pop(pid, None)
+        if not item:
+            return
+        session, _script = item
+        try:
+            session.detach()
+        except Exception:
+            pass
+        log("detached pid=", pid)
+
+
+# ---------------- Windows global hotkeys ----------------
+
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
+WM_HOTKEY = 0x0312
+WM_QUIT = 0x0012
+VK_UP, VK_DOWN, VK_0 = 0x26, 0x28, 0x30
+
+
+class HotkeyThread(threading.Thread):
+    def __init__(self, callback, status_cb):
+        super().__init__(daemon=True)
+        self.callback = callback
+        self.status_cb = status_cb
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self.thread_id = None
+
+    def run(self):
+        self.thread_id = ctypes.WinDLL("kernel32", use_last_error=True).GetCurrentThreadId()
+        combos = [
+            (1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_UP, lambda: self.callback(HOTKEY_STEP)),
+            (2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_DOWN, lambda: self.callback(-HOTKEY_STEP)),
+            (3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_0, lambda: self.callback(0.0)),
+        ]
+        registered = []
+        for hid, mods, vk, _ in combos:
+            if self.user32.RegisterHotKey(None, hid, mods, vk):
+                registered.append(hid)
+        self.status_cb(len(registered) == len(combos))
+        msg = wintypes.MSG()
+        while self.user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                hid = int(msg.wParam)
+                for item_id, _mods, _vk, fn in combos:
+                    if item_id == hid:
+                        fn()
+                        break
+        for hid in registered:
+            self.user32.UnregisterHotKey(None, hid)
+
+    def stop(self):
+        if self.thread_id:
+            self.user32.PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0)
+
+
+# ---------------- Tk UI ----------------
+
+COLORS = {
+    "bg": "#1e1f22",
+    "panel": "#26282d",
+    "btn": "#2f323a",
+    "btn_hover": "#3b3f49",
+    "active": "#2f7d4f",
+    "text": "#e8eaed",
+    "muted": "#8f959e",
+    "green": "#5ee08a",
+}
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.rate = clamp_rate(self.cfg.get("rate", DEFAULT_RATE), DEFAULT_RATE)
+        self.events = queue.Queue()
+        self.stop_event = threading.Event()
+        self.status_busy = False
+        self._rate_gen = 0
+        self._initial_sync_pending = False
+        self._closing = False
+        self._notice_until = 0.0
+        self._notice_sticky = False
+        self.last_status = {"connected": False, "miniapps": 0, "videos": 0, "rate": self.rate}
+        self.rate_buttons = {}
+        self._drag_offset = None
+
+        self.bridge = BridgeServer()
+        self.injector = Injector(self.events, self.stop_event)
+
+        self.build_ui()
+        self.restore_position()
+
+        if not self.bridge.start(init_rate=self.rate):
+            messagebox.showerror("绿泡泡短剧倍速", "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。")
+        else:
+            self._initial_sync_pending = True
+            self.apply_saved_rate()
+            self.injector.start()
+
+        self.hotkeys = HotkeyThread(self.on_hotkey, self.on_hotkey_status)
+        self.hotkeys.start()
+
+        self.root.after(100, self.poll_events)
+        self.root.after(500, self.refresh_status)
+
+    # ---- UI ----
+    def build_ui(self):
+        r = self.root
+        r.title("绿泡泡短剧倍速")
+        r.configure(bg=COLORS["bg"])
+        r.resizable(False, False)
+        r.protocol("WM_DELETE_WINDOW", self.on_close)
+        r.attributes("-topmost", True)
+        try:
+            r.attributes("-alpha", 0.97)
+        except Exception:
+            pass
+        width, height = 700, 214
+        r.geometry("%dx%d" % (width, height))
+
+        header = tk.Frame(r, bg=COLORS["bg"], height=30)
+        header.pack(fill="x", padx=10, pady=(8, 0))
+        title = tk.Label(header, text="绿泡泡短剧倍速", bg=COLORS["bg"], fg=COLORS["text"],
+                         font=("Microsoft YaHei UI", 11, "bold"))
+        title.pack(side="left")
+        self.state_label = tk.Label(header, text="等待短剧窗口…", bg=COLORS["bg"], fg=COLORS["muted"],
+                                    font=("Microsoft YaHei UI", 9))
+        self.state_label.pack(side="left", padx=(12, 0))
+
+        close_btn = tk.Button(header, text="×", command=self.on_close, bg=COLORS["bg"], fg=COLORS["muted"],
+                              activebackground=COLORS["btn_hover"], activeforeground=COLORS["text"],
+                              relief="flat", bd=0, font=("Microsoft YaHei UI", 12), width=2, cursor="hand2")
+        close_btn.pack(side="right")
+        min_btn = tk.Button(header, text="—", command=self.minimize, bg=COLORS["bg"], fg=COLORS["muted"],
+                            activebackground=COLORS["btn_hover"], activeforeground=COLORS["text"],
+                            relief="flat", bd=0, font=("Microsoft YaHei UI", 10), width=2, cursor="hand2")
+        min_btn.pack(side="right")
+
+        row = tk.Frame(r, bg=COLORS["bg"])
+        row.pack(fill="x", padx=10, pady=(8, 0))
+
+        self.minus_btn = self.make_button(row, "－0.01", lambda: self.adjust(-FINE_STEP), width=6)
+        self.minus_btn.pack(side="left")
+
+        self.rate_var = tk.StringVar(value=self.format_number(self.rate))
+        self.rate_entry = tk.Entry(row, textvariable=self.rate_var, width=8, justify="center",
+                                   bg=COLORS["panel"], fg=COLORS["green"], insertbackground=COLORS["green"],
+                                   relief="flat", bd=0, font=("Consolas", 17, "bold"))
+        self.rate_entry.pack(side="left", padx=(6, 0), ipady=3)
+        self.rate_entry.bind("<Return>", self.apply_entry)
+        self.rate_entry.bind("<KP_Enter>", self.apply_entry)
+        self.rate_entry.bind("<FocusIn>", lambda e: self.rate_entry.select_range(0, "end"))
+        self.rate_entry.bind("<FocusOut>", self.on_entry_focus_out)
+
+        tk.Label(row, text="x", bg=COLORS["bg"], fg=COLORS["green"],
+                 font=("Consolas", 13, "bold")).pack(side="left")
+
+        self.plus_btn = self.make_button(row, "＋0.01", lambda: self.adjust(FINE_STEP), width=6)
+        self.plus_btn.pack(side="left", padx=(6, 0))
+
+        self.make_button(row, "重置 0.0625x", lambda: self.set_rate(0.0625), width=11).pack(side="left", padx=(8, 0))
+
+        tk.Label(row, text="范围 0.01x ~ 10x · 回车应用", bg=COLORS["bg"], fg=COLORS["muted"],
+                 font=("Microsoft YaHei UI", 8)).pack(side="right")
+
+        presets = tk.Frame(r, bg=COLORS["bg"])
+        presets.pack(fill="x", padx=10, pady=(7, 0))
+        preset_values = (0.01, 0.0625, 0.1, 0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 10.0)
+        for i, value in enumerate(preset_values):
+            b = self.make_button(presets, self.format_rate(value), lambda v=value: self.set_rate(v), width=6)
+            b.grid(row=i // 5, column=i % 5, padx=2, pady=2, sticky="ew")
+            self.rate_buttons[value] = b
+        for col in range(5):
+            presets.grid_columnconfigure(col, weight=1)
+
+        footer = tk.Frame(r, bg=COLORS["bg"])
+        footer.pack(fill="x", padx=12, pady=(9, 0))
+        self.detail_label = tk.Label(footer, text="", bg=COLORS["bg"], fg=COLORS["muted"],
+                                     font=("Microsoft YaHei UI", 8), anchor="w")
+        self.detail_label.pack(side="left")
+        self.hotkey_label = tk.Label(footer, text="Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置", bg=COLORS["bg"],
+                                     fg=COLORS["muted"], font=("Microsoft YaHei UI", 8))
+        self.hotkey_label.pack(side="right")
+
+        for widget in (r, header, title):
+            widget.bind("<Button-1>", self.start_drag)
+            widget.bind("<B1-Motion>", self.on_drag)
+
+        self.highlight_rate()
+
+    def make_button(self, parent, text, command, width=5):
+        return tk.Button(parent, text=text, command=command, width=width, bg=COLORS["btn"], fg=COLORS["text"],
+                         activebackground=COLORS["active"], activeforeground="#ffffff",
+                         relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                         font=("Microsoft YaHei UI", 9))
+
+    def format_rate(self, value):
+        return ("%.4f" % float(value)).rstrip("0").rstrip(".") + "x"
+
+    def highlight_rate(self, force_entry=False):
+        for value, button in self.rate_buttons.items():
+            if abs(float(value) - self.rate) < 0.001:
+                button.configure(bg=COLORS["active"], fg="#ffffff", font=("Microsoft YaHei UI", 9, "bold"))
+            else:
+                button.configure(bg=COLORS["btn"], fg=COLORS["text"], font=("Microsoft YaHei UI", 9))
+        try:
+            if force_entry or self.root.focus_get() is not self.rate_entry:
+                self.rate_var.set(self.format_number(self.rate))
+        except Exception:
+            self.rate_var.set(self.format_number(self.rate))
+
+    def format_number(self, value):
+        return ("%.4f" % float(value)).rstrip("0").rstrip(".")
+
+    def on_entry_focus_out(self, event=None):
+        self.rate_var.set(self.format_number(self.rate))
+
+    def apply_entry(self, event=None):
+        text = self.rate_var.get().strip().lower().rstrip("x")
+        try:
+            value = float(text)
+            if value != value or value in (float("inf"), float("-inf")):
+                raise ValueError("non-finite")
+        except ValueError:
+            self.rate_var.set(self.format_number(self.rate))
+            self.root.focus_set()
+            return "break"
+        self.set_rate(value, force_entry=True)
+        self.root.focus_set()
+        return "break"
+
+    def start_drag(self, event):
+        self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+
+    def on_drag(self, event):
+        if not self._drag_offset:
+            return
+        x = event.x_root - self._drag_offset[0]
+        y = event.y_root - self._drag_offset[1]
+        self.root.geometry("+%d+%d" % (x, y))
+
+    def _virtual_screen_bounds(self):
+        if os.name == "nt":
+            try:
+                u32 = ctypes.windll.user32
+                vx = u32.GetSystemMetrics(76)   # SM_XVIRTUALSCREEN
+                vy = u32.GetSystemMetrics(77)   # SM_YVIRTUALSCREEN
+                vw = u32.GetSystemMetrics(78)   # SM_CXVIRTUALSCREEN
+                vh = u32.GetSystemMetrics(79)   # SM_CYVIRTUALSCREEN
+                if vw > 0 and vh > 0:
+                    return vx, vy, vx + vw, vy + vh
+            except Exception:
+                pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def restore_position(self):
+        pos = self.cfg.get("position")
+        if isinstance(pos, list) and len(pos) == 2:
+            try:
+                x, y = int(pos[0]), int(pos[1])
+                vx1, vy1, vx2, vy2 = self._virtual_screen_bounds()
+                if vx1 - 50 <= x <= vx2 - 100 and vy1 - 20 <= y <= vy2 - 50:
+                    self.root.geometry("+%d+%d" % (x, y))
+                    return
+            except Exception:
+                pass
+        # default: right side of the first 绿泡泡短剧 window, or top-right of screen
+        rect = find_drama_window()
+        if rect:
+            left, top, right, bottom = rect
+            vx1, _vy1, vx2, _vy2 = self._virtual_screen_bounds()
+            x = right + 12
+            if x + 720 > vx2:
+                x = max(vx1, left - 720)
+            self.root.geometry("+%d+%d" % (x, top + 40))
+        else:
+            self.root.geometry("+%d+%d" % (self.root.winfo_screenwidth() - 740, 80))
+
+    def save_position(self):
+        try:
+            self.cfg["position"] = [self.root.winfo_x(), self.root.winfo_y()]
+            save_config(self.cfg)
+        except Exception as e:
+            log("save_position error:", e)
+
+    def minimize(self):
+        self.root.iconify()
+
+    # ---- actions ----
+    def apply_saved_rate(self):
+        self.set_rate(self.rate, save=False, clear_initial=True, force_entry=True)
+
+    def set_rate(self, value, save=True, clear_initial=False, force_entry=True):
+        value = clamp_rate(value, self.rate)
+        self._rate_gen += 1
+        gen = self._rate_gen
+        self.rate = value
+        self.highlight_rate(force_entry=force_entry)
+        if save:
+            self.cfg["rate"] = value
+            save_config(self.cfg)
+        threading.Thread(target=self._set_rate_bg, args=(value, gen, clear_initial), daemon=True).start()
+
+    def _set_rate_bg(self, value, gen, clear_initial=False):
+        try:
+            result = api("/api/speed", "POST", {"rate": value})
+            self.events.put(("status", (gen, result)))
+        except Exception as e:
+            log("set rate failed:", e)
+        finally:
+            if clear_initial:
+                self.events.put(("initial_sync_done", None))
+
+    def adjust(self, delta):
+        if delta == 0:
+            self.set_rate(0.0625)
+        else:
+            self.set_rate(self.rate + delta)
+
+    def on_hotkey(self, delta):
+        self.events.put(("hotkey", delta))
+
+    def on_hotkey_status(self, ok):
+        self.events.put(("hotkey_status", ok))
+
+    # ---- status polling ----
+    def refresh_status(self):
+        if not self.status_busy and not self._closing:
+            self.status_busy = True
+            gen = self._rate_gen
+            threading.Thread(target=self._refresh_status_bg, args=(gen,), daemon=True).start()
+        if not self._closing:
+            self.root.after(1000, self.refresh_status)
+
+    def _refresh_status_bg(self, gen):
+        try:
+            status = api("/api/status", timeout=1.2)
+            self.events.put(("status", (gen, status)))
+        except Exception:
+            self.events.put(("bridge_down", None))
+        finally:
+            self.status_busy = False
+
+    def poll_events(self):
+        try:
+            while True:
+                kind, data = self.events.get_nowait()
+                if kind == "initial_sync_done":
+                    self._initial_sync_pending = False
+                elif kind == "hotkey":
+                    self.adjust(data)
+                elif kind == "hotkey_status":
+                    self.hotkey_label.configure(
+                        text=("Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置" if data else "快捷键注册失败（可能被其他软件占用）"))
+                elif kind == "status" and data:
+                    gen, status = data
+                    self.apply_status(gen, status)
+                elif kind == "bridge_down":
+                    self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
+                    if time.monotonic() >= self._notice_until and not self._notice_sticky:
+                        self.detail_label.configure(text="请重新启动插件", fg=COLORS["muted"])
+                elif kind == "inject_busy":
+                    self._notice_sticky = True
+                    self.detail_label.configure(text=str(data), fg="#ffd166")
+                elif kind == "inject":
+                    self._notice_sticky = False
+                    self._notice_until = time.monotonic() + 3.5
+                    self.detail_label.configure(text=str(data), fg=COLORS["muted"])
+                elif kind == "inject_error":
+                    self._notice_sticky = False
+                    self._notice_until = time.monotonic() + 8.0
+                    self.detail_label.configure(text=str(data), fg="#ff8a80")
+        except queue.Empty:
+            pass
+        if not self._closing:
+            self.root.after(100, self.poll_events)
+
+    def apply_status(self, gen, status):
+        self.last_status = status
+        server_rate = clamp_rate(status.get("rate", self.rate), self.rate)
+        if gen == self._rate_gen and not self._initial_sync_pending and abs(server_rate - self.rate) > 0.001:
+            self.rate = server_rate
+            self.highlight_rate(force_entry=False)
+        show_routine_detail = (not self._notice_sticky) and (time.monotonic() >= self._notice_until)
+        if status.get("connected"):
+            videos = int(status.get("videos", 0))
+            if videos > 0:
+                self.state_label.configure(text="已连接 · 视频 %d 个" % videos, fg=COLORS["green"])
+            else:
+                self.state_label.configure(text="已连接 · 等待视频…", fg="#ffd166")
+            if show_routine_detail:
+                if self.rate < 0.0625:
+                    self.detail_label.configure(text="极慢模式：0.01–0.06x 使用逐帧慢放（无音频）", fg=COLORS["muted"])
+                else:
+                    self.detail_label.configure(text="切换剧集自动保持倍速", fg=COLORS["muted"])
+        else:
+            self.state_label.configure(text="等待短剧窗口…", fg=COLORS["muted"])
+            if show_routine_detail:
+                self.detail_label.configure(text="在微信中打开「绿泡泡短剧」；若已打开，请关闭后重开一次", fg=COLORS["muted"])
+
+    def on_close(self):
+        if self._closing:
+            return
+        self._closing = True
+        self.save_position()
+        self.stop_event.set()
+        try:
+            self.hotkeys.stop()
+        except Exception:
+            pass
+        try:
+            if self.injector.is_alive():
+                self.injector.join(timeout=1.5)
+        except Exception:
+            pass
+        self.bridge.stop()
+        self.root.destroy()
+
+
+def find_drama_window():
+    if os.name != "nt":
+        return None
+    try:
+        import win32gui
+        found = []
+
+        def cb(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd):
+                title = win32gui.GetWindowText(hwnd)
+                if "绿泡泡短剧" in title:
+                    found.append(win32gui.GetWindowRect(hwnd))
+
+        win32gui.EnumWindows(cb, None)
+        return found[0] if found else None
+    except Exception:
+        return None
+
+
+_instance_mutex = None
+
+
+def _ensure_single_instance():
+    global _instance_mutex
+    if os.name != "nt":
+        return True
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    handle = kernel32.CreateMutexW(None, False, "GreenBubbleDramaSpeed_SingleInstance")
+    if not handle:
+        return True
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        try:
+            hwnd = ctypes.windll.user32.FindWindowW(None, "绿泡泡短剧倍速")
+            if hwnd:
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return False
+    _instance_mutex = handle
+    return True
+
+
+def main():
+    if not _ensure_single_instance():
+        return
+    root = tk.Tk()
+    app = App(root)
+    try:
+        root.mainloop()
+    finally:
+        app.stop_event.set()
+        try:
+            app.bridge.stop()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

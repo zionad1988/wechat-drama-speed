@@ -1,0 +1,10 @@
+{
+  "name": "green-bubble-drama-speed",
+  "version": "1.0.0",
+  "private": true,
+  "description": "绿泡泡短剧 PC 微信小程序倍速控制插件",
+  "dependencies": {
+    "protobufjs": "^7.5.4",
+    "ws": "^8.18.3"
+  }
+}

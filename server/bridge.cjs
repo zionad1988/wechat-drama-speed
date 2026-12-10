@@ -1,0 +1,608 @@
+'use strict';
+
+const http = require('http');
+const { WebSocketServer, WebSocket } = require('ws');
+const codex = require('./third-party/RemoteDebugCodex.js');
+const proto = require('./third-party/WARemoteDebugProtobuf.js');
+
+const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
+const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
+const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
+const BRIDGE_VERSION = 2;
+const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
+const MIN_RATE = 0.01;
+const MAX_RATE = 10.0;
+const DEFAULT_RATE = 0.0625;
+
+let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
+  ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
+  : DEFAULT_RATE;
+let outerSeq = 0;
+let cdpIdSeq = 100000;
+
+const miniapps = new Set();
+const externalCdpClients = new Set();
+
+const log = (...args) => {
+  const ts = new Date().toISOString().slice(11, 19);
+  console.log(ts, ...args);
+};
+
+function encodeCdp(text) {
+  const wrapped = codex.wrapDebugMessageData(
+    { jscontext_id: '', op_id: Math.round(100 * Math.random()), payload: text },
+    'chromeDevtools',
+    0,
+  );
+  return proto.mmbizwxadevremote.WARemoteDebug_DebugMessage.encode({
+    seq: ++outerSeq,
+    category: 'chromeDevtools',
+    data: wrapped.buffer,
+    compressAlgo: 0,
+    originalSize: wrapped.originalSize,
+  }).finish();
+}
+
+function safeParse(text) {
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+class MiniappConnection {
+  constructor(ws) {
+    this.ws = ws;
+    this.id = Math.random().toString(16).slice(2, 8);
+    this.pending = new Map();
+    this.videoCtx = new Set();
+    this.knownCtx = new Set();
+    this.maxContextId = 12;
+    this.appid = null;
+    this.appidCheckedAt = 0;
+    this.videoCount = 0;
+    this.lastFullScan = 0;
+    this.lastSeen = Date.now();
+    this.ready = false;
+  }
+
+  sendCdp(method, params, timeoutMs = 2500) {
+    return new Promise((resolve) => {
+      if (this.ws.readyState !== WebSocket.OPEN) {
+        resolve({ ok: false, error: 'not-connected' });
+        return;
+      }
+      const id = ++cdpIdSeq;
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        resolve({ ok: false, error: 'timeout' });
+      }, timeoutMs);
+      this.pending.set(id, (msg) => {
+        clearTimeout(timer);
+        if (msg.error) {
+          resolve({ ok: false, error: msg.error.message || String(msg.error) });
+          return;
+        }
+        resolve({ ok: true, result: msg.result || {} });
+      });
+      try {
+        this.ws.send(encodeCdp(JSON.stringify({ id, method, params })), { binary: true });
+      } catch (e) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
+
+  async evaluate(expression, contextId, timeoutMs = 2500) {
+    const r = await this.sendCdp('Runtime.evaluate', {
+      expression,
+      contextId,
+      returnByValue: true,
+      awaitPromise: true,
+    }, timeoutMs);
+    if (!r.ok) return r;
+    const result = r.result || {};
+    if (result.exceptionDetails) {
+      const desc = result.exceptionDetails.exception && result.exceptionDetails.exception.description;
+      return { ok: false, error: desc || 'javascript-exception' };
+    }
+    return { ok: true, value: result.result ? result.result.value : undefined };
+  }
+}
+
+function onMiniappMessage(conn, data) {
+  conn.lastSeen = Date.now();
+  let decoded;
+  try {
+    decoded = proto.mmbizwxadevremote.WARemoteDebug_DebugMessage.decode(data);
+  } catch (e) {
+    log('[miniapp] decode error', e.message);
+    return;
+  }
+  let unwrapped;
+  try {
+    unwrapped = codex.unwrapDebugMessageData(decoded);
+  } catch (e) {
+    log('[miniapp] unwrap error', e.message);
+    return;
+  }
+  if (!unwrapped) return;
+  if (unwrapped.category === 'chromeDevtoolsResult') {
+    const payload = String(unwrapped.data.payload);
+    const msg = safeParse(payload);
+    if (msg && typeof msg.id === 'number' && conn.pending.has(msg.id)) {
+      const fn = conn.pending.get(msg.id);
+      conn.pending.delete(msg.id);
+      fn(msg);
+    } else if (msg && msg.method === 'Runtime.executionContextCreated' && msg.params && msg.params.context) {
+      const cid = Number(msg.params.context.id);
+      if (Number.isInteger(cid) && cid > 0) {
+        conn.knownCtx.add(cid);
+        if (cid > conn.maxContextId) conn.maxContextId = Math.min(128, cid);
+        conn.lastFullScan = 0;
+      }
+    } else if (msg && msg.method === 'Runtime.executionContextDestroyed' && msg.params) {
+      const cid = Number(msg.params.executionContextId);
+      conn.knownCtx.delete(cid);
+      conn.videoCtx.delete(cid);
+    }
+    for (const client of externalCdpClients) {
+      if (client.readyState === WebSocket.OPEN) client.send(payload);
+    }
+    return;
+  }
+  if (unwrapped.category === 'setupContext') {
+    conn.ready = true;
+    log(`[miniapp:${conn.id}] setupContext`);
+  }
+}
+
+const debugWss = new WebSocketServer({ host: '127.0.0.1', port: DEBUG_PORT });
+debugWss.on('error', (e) => {
+  log(`[debug] server error: ${e.message}`);
+  process.exit(1);
+});
+debugWss.on('connection', (ws) => {
+  const conn = new MiniappConnection(ws);
+  miniapps.add(conn);
+  log(`[miniapp:${conn.id}] connected (total=${miniapps.size})`);
+  ws.on('message', (data) => onMiniappMessage(conn, data));
+  ws.on('error', (e) => log(`[miniapp:${conn.id}] error`, e.message));
+  ws.on('close', () => {
+    miniapps.delete(conn);
+    for (const fn of conn.pending.values()) {
+      try { fn({ error: { message: 'closed' } }); } catch {}
+    }
+    conn.pending.clear();
+    log(`[miniapp:${conn.id}] disconnected (total=${miniapps.size})`);
+  });
+});
+log(`[debug] ws://127.0.0.1:${DEBUG_PORT}`);
+
+// Optional CDP proxy for advanced users / devtools
+const cdpWss = new WebSocketServer({ host: '127.0.0.1', port: CDP_PORT });
+cdpWss.on('error', (e) => {
+  log(`[cdp] server error (disabled): ${e.message}`);
+});
+cdpWss.on('connection', (ws) => {
+  externalCdpClients.add(ws);
+  ws.on('message', (data) => {
+    const text = data.toString();
+    for (const conn of miniapps) {
+      if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(encodeCdp(text), { binary: true });
+    }
+  });
+  ws.on('close', () => externalCdpClients.delete(ws));
+});
+log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
+
+function agentExpression(rate) {
+  const r = Number(rate);
+  return `(function(){
+    var R = ${r};
+    var NATIVE_MIN = 0.0625;
+    var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = { rate: R, timer: null, vids: new WeakMap() });
+    S.rate = R;
+    if (!S.vids) S.vids = new WeakMap();
+    if (S.ver !== 3) {
+      if (S.timer) clearInterval(S.timer);
+      S.timer = null;
+      S.ver = 3;
+    }
+    function stopSlow(v, st) {
+      var wasActive = !!st.slowActive;
+      if (st.timer) { clearInterval(st.timer); st.timer = null; }
+      if (st.onSeeking) {
+        v.removeEventListener('seeking', st.onSeeking);
+        v.removeEventListener('seeked', st.onSeeking);
+        st.onSeeking = null;
+      }
+      if (st.onPlay) { v.removeEventListener('play', st.onPlay); st.onPlay = null; }
+      if (st.onPause) { v.removeEventListener('pause', st.onPause); st.onPause = null; }
+      if (st.onLoadStart) { v.removeEventListener('loadstart', st.onLoadStart); st.onLoadStart = null; }
+      if (st.onEnded) { v.removeEventListener('ended', st.onEnded); st.onEnded = null; }
+      st.slowActive = false;
+      st.finishingEnded = false;
+      st.ignorePause = 0;
+      var resume = wasActive && !!st.wasPlaying && !v.ended;
+      st.wasPlaying = false;
+      if (resume) { try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) {} }
+    }
+    function pauseNative(v, st) {
+      if (!v.paused) {
+        st.ignorePause = (st.ignorePause || 0) + 1;
+        try { v.pause(); } catch (e) {}
+      }
+    }
+    function startSlow(v, st) {
+      st.slowActive = true;
+      if (st.timer) return;
+      st.wasPlaying = !v.paused && !v.ended;
+      st.last = Date.now();
+      st.ignorePause = 0;
+      st.finishingEnded = false;
+      st.onSeeking = function () { st.last = Date.now(); };
+      v.addEventListener('seeking', st.onSeeking);
+      v.addEventListener('seeked', st.onSeeking);
+      st.onPlay = function () {
+        if (st.finishingEnded) return;
+        st.wasPlaying = true;
+        st.last = Date.now();
+        pauseNative(v, st);
+      };
+      v.addEventListener('play', st.onPlay);
+      st.onPause = function () {
+        if (st.ignorePause > 0) {
+          st.ignorePause--;
+          return;
+        }
+        if (!st.finishingEnded) st.wasPlaying = false;
+      };
+      v.addEventListener('pause', st.onPause);
+      st.onLoadStart = function () {
+        st.finishingEnded = false;
+        st.last = Date.now();
+      };
+      v.addEventListener('loadstart', st.onLoadStart);
+      st.onEnded = function () {
+        st.finishingEnded = false;
+        st.wasPlaying = false;
+        try { v.playbackRate = NATIVE_MIN; } catch (e) {}
+      };
+      v.addEventListener('ended', st.onEnded);
+      pauseNative(v, st);
+      try { v.playbackRate = NATIVE_MIN; } catch (e) {}
+      st.timer = setInterval(function () {
+        var now = Date.now();
+        var dt = (now - st.last) / 1000;
+        st.last = now;
+        if (dt <= 0 || !st.wasPlaying || st.finishingEnded) return;
+        if (v.seeking || v.readyState < 2) return;
+        var t = v.currentTime + dt * st.target;
+        var d = v.duration;
+        if (d && isFinite(d) && t >= d) {
+          if (v.loop) {
+            try { v.currentTime = 0; } catch (e) {}
+            return;
+          }
+          st.wasPlaying = false;
+          st.finishingEnded = true;
+          try {
+            v.currentTime = d;
+            v.playbackRate = 1;
+            var p = v.play();
+            if (p && p.catch) p.catch(function(){ st.finishingEnded = false; });
+          } catch (e) {
+            st.finishingEnded = false;
+          }
+          setTimeout(function () { st.finishingEnded = false; }, 500);
+          return;
+        }
+        try { v.currentTime = t; } catch (e) {}
+      }, 100);
+    }
+    function applyVideo(v, target) {
+      var st = S.vids.get(v);
+      if (!st) {
+        st = {
+          timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
+          ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
+          onLoadStart: null, onEnded: null, target: target
+        };
+        S.vids.set(v, st);
+      }
+      st.target = target;
+      if (target < NATIVE_MIN - 1e-9) {
+        startSlow(v, st);
+      } else {
+        if (st.slowActive || st.timer) stopSlow(v, st);
+        try {
+          if (Math.abs(v.playbackRate - target) > 0.001) v.playbackRate = target;
+          if (Math.abs(v.defaultPlaybackRate - target) > 0.001) v.defaultPlaybackRate = target;
+        } catch (e) {}
+      }
+    }
+    function apply(target) {
+      if (typeof document === 'undefined') return -1;
+      var list = document.querySelectorAll('video');
+      for (var i = 0; i < list.length; i++) applyVideo(list[i], target);
+      return list.length;
+    }
+    if (!S.timer) {
+      S.timer = setInterval(function () { apply(S.rate); }, 800);
+    }
+    return apply(R);
+  })()`;
+}
+
+async function identifyAppid(conn) {
+  if (conn.appid) return conn.appid;
+  const now = Date.now();
+  if (now - conn.appidCheckedAt < 1000) return null;
+  conn.appidCheckedAt = now;
+  const candidates = new Set([4, 3, 2, 1, 5, 6, ...conn.knownCtx]);
+  const results = await Promise.all(Array.from(candidates).map(async (cid) => {
+    const r = await conn.evaluate(
+      "(function(){try{return typeof wx!=='undefined'&&wx.getAccountInfoSync?wx.getAccountInfoSync().miniProgram.appId:''}catch(e){return ''}})()",
+      cid,
+      1200,
+    );
+    return { cid, r };
+  }));
+  for (const { cid, r } of results) {
+    if (r.ok) conn.knownCtx.add(cid);
+    if (r.ok && typeof r.value === 'string' && r.value) {
+      conn.appid = r.value;
+      log(`[miniapp:${conn.id}] appid=${conn.appid}`);
+      return conn.appid;
+    }
+  }
+  return null;
+}
+
+function isTarget(conn) {
+  return conn.appid === TARGET_APPID;
+}
+
+async function evaluateAgent(conn, contextId) {
+  const r = await conn.evaluate(agentExpression(desiredRate), contextId, 1800);
+  if (!r.ok) {
+    if (r.error && r.error.includes('Cannot find context')) {
+      conn.videoCtx.delete(contextId);
+      conn.knownCtx.delete(contextId);
+      return { ok: false, missing: true, count: 0 };
+    }
+    return { ok: false, missing: false, count: 0 };
+  }
+  conn.knownCtx.add(contextId);
+  const count = typeof r.value === 'number' ? r.value : 0;
+  if (count > 0) conn.videoCtx.add(contextId);
+  return { ok: true, missing: false, count };
+}
+
+let activeTick = null;
+let queuedTick = null;
+let queuedForce = false;
+
+async function runTick(force = false) {
+  for (const conn of miniapps) {
+    if (conn.appid && !isTarget(conn)) {
+      conn.videoCount = 0;
+      continue;
+    }
+    if (!conn.appid) {
+      await identifyAppid(conn);
+      if (!isTarget(conn)) {
+        conn.videoCount = 0;
+        continue;
+      }
+    }
+
+    const now = Date.now();
+    let contexts = Array.from(conn.videoCtx);
+    const needFullScan = force || contexts.length === 0 || now - conn.lastFullScan > 8000;
+    if (needFullScan) {
+      const scanMax = Math.max(12, conn.maxContextId);
+      const set = new Set(conn.knownCtx);
+      for (let i = 1; i <= scanMax; i++) set.add(i);
+      contexts = Array.from(set).sort((a, b) => a - b);
+      conn.lastFullScan = now;
+    }
+
+    let total = 0;
+    let maxAlive = 0;
+    const results = await Promise.all(contexts.map(async (cid) => {
+      const r = await evaluateAgent(conn, cid);
+      return { cid, ...r };
+    }));
+    for (const r of results) {
+      if (r.ok) {
+        if (r.cid > maxAlive) maxAlive = r.cid;
+        if (r.count > 0) total += r.count;
+      }
+    }
+    // Expand upper context bound dynamically when active IDs approach the ceiling or no video was found yet.
+    if (needFullScan && (maxAlive >= conn.maxContextId - 2 || total === 0) && conn.maxContextId < 64) {
+      const prevMax = conn.maxContextId;
+      let misses = 0;
+      const probeLimit = Math.min(64, prevMax + 16);
+      for (let cid = prevMax + 1; cid <= probeLimit; cid++) {
+        const extra = await evaluateAgent(conn, cid);
+        if (extra.ok) {
+          misses = 0;
+          if (cid > conn.maxContextId) conn.maxContextId = Math.min(64, cid + 4);
+          if (extra.count > 0) total += extra.count;
+        } else if (extra.missing) {
+          misses++;
+          if (misses >= 6) break;
+        }
+      }
+    }
+    conn.videoCount = total;
+
+    // If all cached video contexts vanished, rescan on the next tick.
+    if (conn.videoCtx.size === 0 && conn.videoCount === 0) conn.lastFullScan = 0;
+  }
+}
+
+function tick(force = false) {
+  if (!activeTick) {
+    const run = (async () => {
+      try {
+        await runTick(force);
+      } finally {
+        activeTick = null;
+      }
+    })();
+    activeTick = run;
+    return run;
+  }
+  if (!force) return activeTick;
+  queuedForce = true;
+  if (!queuedTick) {
+    queuedTick = activeTick.catch(() => {}).then(() => {
+      const f = queuedForce;
+      queuedTick = null;
+      queuedForce = false;
+      return tick(f);
+    });
+  }
+  return queuedTick;
+}
+
+function statusPayload() {
+  const targets = Array.from(miniapps).filter(isTarget);
+  const videos = targets.reduce((sum, c) => sum + (c.videoCount || 0), 0);
+  return {
+    ok: true,
+    rate: desiredRate,
+    miniapps: targets.length,
+    videos,
+    connected: targets.length > 0,
+  };
+}
+
+function clampRate(rate) {
+  const n = Number(rate);
+  if (!Number.isFinite(n)) return null;
+  return Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, n)) * 10000) / 10000;
+}
+
+const HTTP_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET,POST,OPTIONS',
+  'access-control-allow-headers': 'content-type',
+};
+
+function sendJson(res, code, obj) {
+  res.writeHead(code, HTTP_HEADERS);
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = '';
+    req.on('data', (chunk) => { data += chunk; if (data.length > 65536) req.destroy(); });
+    req.on('end', () => resolve(data));
+    req.on('error', () => resolve(''));
+  });
+}
+
+const CONTROL_HTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>绿泡泡短剧倍速</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#15161a;color:#e8eaed;font-family:"Microsoft YaHei",system-ui,sans-serif}
+  .card{width:min(560px,92vw);background:#202227;border:1px solid #33363d;border-radius:18px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+  h1{font-size:20px;margin:0 0 6px}.sub{color:#9aa0a6;font-size:13px;margin-bottom:20px}
+  .status{background:#181a1e;border-radius:12px;padding:12px 14px;font-size:13px;color:#aab0b8;margin-bottom:18px;line-height:1.7}
+  .status b{color:#5ee08a}.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+  button{cursor:pointer;border:1px solid #373b43;background:#2a2d34;color:#e8eaed;border-radius:10px;padding:10px 4px;font-size:13px;transition:.15s}
+  button:hover{background:#343841}button.active{background:#2f7d4f;border-color:#43a86b;color:#fff;font-weight:700}
+  .row{display:flex;gap:8px;margin-top:12px}.row button{flex:1}
+  .foot{margin-top:16px;color:#7d838b;font-size:12px;line-height:1.7}
+</style></head><body><div class="card">
+<h1>绿泡泡短剧倍速</h1><div class="sub">PC 微信小程序播放速度控制</div>
+<div class="status" id="status">正在连接…</div>
+<div class="grid" id="grid"></div>
+<div class="row"><button onclick="adjust(-0.25)">－ 0.25</button><button onclick="setRate(1)">重置 1.0x</button><button onclick="adjust(0.25)">＋ 0.25</button></div>
+<div class="foot">快捷键：Ctrl+Alt+↑ 加速 / Ctrl+Alt+↓ 减速（每次 0.1）/ Ctrl+Alt+0 重置<br>支持 0.01x ~ 10x。低于 0.0625x 时使用逐帧慢放（无音频）。插件会持续保持倍速。</div>
+</div><script>
+const rates=[0.01,0.0625,0.1,0.25,0.5,0.75,1,1.25,1.5,2,2.5,3,5,8,10];
+const grid=document.getElementById('grid');
+rates.forEach(r=>{const b=document.createElement('button');b.textContent=r+'x';b.dataset.rate=r;b.onclick=()=>setRate(r);grid.appendChild(b)});
+function fmtRate(r){return String(Number(r).toFixed(4)).replace(/0+$/,'').replace(/\.$/,'')}
+async function call(path,body){const opt=body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);return r.json()}
+async function refresh(){try{const s=await call('/api/status');document.getElementById('status').innerHTML=s.connected?('已连接：<b>'+s.miniapps+'</b> 个短剧窗口　视频：<b>'+s.videos+'</b> 个　当前倍速：<b>'+fmtRate(s.rate)+'x</b>'):'等待短剧窗口… 请在微信中打开「绿泡泡短剧」';document.querySelectorAll('#grid button').forEach(b=>b.classList.toggle('active',Number(b.dataset.rate)===s.rate))}catch(e){document.getElementById('status').textContent='后台服务未启动'}}
+async function setRate(r){await call('/api/speed',{rate:r});refresh()}
+async function adjust(d){await call('/api/adjust',{delta:d});refresh()}
+refresh();setInterval(refresh,1000);
+</script></body></html>`;
+
+const httpServer = http.createServer(async (req, res) => {
+  const url = new URL(req.url || '/', 'http://127.0.0.1');
+  const path = url.pathname;
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, HTTP_HEADERS);
+    res.end();
+    return;
+  }
+
+  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(CONTROL_HTML);
+    return;
+  }
+
+  if (req.method === 'GET' && path === '/api/status') {
+    sendJson(res, 200, statusPayload());
+    return;
+  }
+
+  if (req.method === 'GET' && path === '/api/health') {
+    sendJson(res, 200, { ok: true, version: BRIDGE_VERSION });
+    return;
+  }
+
+  if (req.method === 'POST' && path === '/api/speed') {
+    let body = {};
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+    const rate = clampRate(url.searchParams.get('rate') ?? body.rate);
+    if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid rate' }); return; }
+    desiredRate = rate;
+    await tick(true);
+    sendJson(res, 200, statusPayload());
+    return;
+  }
+
+  if (req.method === 'POST' && path === '/api/adjust') {
+    let body = {};
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+    const delta = Number(url.searchParams.get('delta') ?? body.delta ?? 0);
+    const rate = clampRate(desiredRate + delta);
+    if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
+    desiredRate = rate;
+    await tick(true);
+    sendJson(res, 200, statusPayload());
+    return;
+  }
+
+  sendJson(res, 404, { ok: false, error: 'not found' });
+});
+
+httpServer.on('error', (e) => {
+  log(`[http] server error: ${e.message}`);
+  process.exit(1);
+});
+
+httpServer.listen(HTTP_PORT, '127.0.0.1', () => {
+  log(`[http] http://127.0.0.1:${HTTP_PORT}`);
+});
+
+setInterval(() => { tick(false).catch((e) => log('[tick] error', e.message)); }, 1200).unref();
+
+process.on('SIGINT', () => process.exit(0));
+process.on('SIGTERM', () => process.exit(0));
