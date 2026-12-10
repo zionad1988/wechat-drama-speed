@@ -8,15 +8,19 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 2;
+const BRIDGE_VERSION = 6;
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
-const DEFAULT_RATE = 0.0625;
+const DEFAULT_RATE = 1.0;
+const DEFAULT_LOOP = true;
+const DEFAULT_MUTE = true;
 
 let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
   ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
   : DEFAULT_RATE;
+let desiredLoop = parseBoolFlag(process.env.GB_INIT_LOOP) ?? DEFAULT_LOOP;
+let desiredMute = parseBoolFlag(process.env.GB_INIT_MUTE) ?? DEFAULT_MUTE;
 let outerSeq = 0;
 let cdpIdSeq = 100000;
 
@@ -195,18 +199,24 @@ cdpWss.on('connection', (ws) => {
 });
 log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
 
-function agentExpression(rate) {
+function agentExpression(rate, loop, mute) {
   const r = Number(rate);
+  const l = Boolean(loop);
+  const m = Boolean(mute);
   return `(function(){
     var R = ${r};
+    var L = ${l};
+    var M = ${m};
     var NATIVE_MIN = 0.0625;
-    var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = { rate: R, timer: null, vids: new WeakMap() });
+    var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = { rate: R, loop: L, mute: M, timer: null, vids: new WeakMap() });
     S.rate = R;
+    S.loop = L;
+    S.mute = M;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 3) {
+    if (S.ver !== 6) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
-      S.ver = 3;
+      S.ver = 6;
     }
     function stopSlow(v, st) {
       var wasActive = !!st.slowActive;
@@ -264,6 +274,15 @@ function agentExpression(rate) {
       };
       v.addEventListener('loadstart', st.onLoadStart);
       st.onEnded = function () {
+        if (S.loop) {
+          st.finishingEnded = false;
+          st.wasPlaying = true;
+          st.last = Date.now();
+          try { v.currentTime = 0; } catch (e) {}
+          pauseNative(v, st);
+          try { v.playbackRate = NATIVE_MIN; } catch (e) {}
+          return;
+        }
         st.finishingEnded = false;
         st.wasPlaying = false;
         try { v.playbackRate = NATIVE_MIN; } catch (e) {}
@@ -280,7 +299,7 @@ function agentExpression(rate) {
         var t = v.currentTime + dt * st.target;
         var d = v.duration;
         if (d && isFinite(d) && t >= d) {
-          if (v.loop) {
+          if (S.loop || v.loop) {
             try { v.currentTime = 0; } catch (e) {}
             return;
           }
@@ -300,37 +319,165 @@ function agentExpression(rate) {
         try { v.currentTime = t; } catch (e) {}
       }, 100);
     }
-    function applyVideo(v, target) {
+    function applyLoop(v, st, loopOn) {
+      if (!st.onEndedCapture) {
+        st.onEndedCapture = function (ev) {
+          if (!S.loop || st.slowActive) return;
+          if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation();
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          try {
+            v.loop = true;
+            v.currentTime = 0;
+            var p = v.play();
+            if (p && p.catch) p.catch(function(){});
+          } catch (e) {}
+        };
+        v.addEventListener('ended', st.onEndedCapture, true);
+      }
+      try {
+        if (loopOn) {
+          if (!v.loop) v.loop = true;
+          st.loopManaged = true;
+        } else if (st.loopManaged) {
+          if (v.loop) v.loop = false;
+          st.loopManaged = false;
+        }
+      } catch (e) {}
+    }
+    function applyMute(v, st, muteOn) {
+      if (!st.onMuteGuard) {
+        st.onMuteGuard = function () {
+          if (S.mute && !v.muted) {
+            try { v.muted = true; } catch (e) {}
+          }
+        };
+        v.addEventListener('volumechange', st.onMuteGuard);
+        v.addEventListener('play', st.onMuteGuard);
+        v.addEventListener('loadstart', st.onMuteGuard);
+      }
+      try {
+        if (muteOn) {
+          if (!v.muted) v.muted = true;
+          st.muteManaged = true;
+        } else if (st.muteManaged) {
+          if (v.muted) v.muted = false;
+          st.muteManaged = false;
+        }
+      } catch (e) {}
+    }
+    function clearRamp(st) {
+      if (st.rampTimer) {
+        clearTimeout(st.rampTimer);
+        st.rampTimer = null;
+      }
+      st.rampTarget = null;
+    }
+    function setNativeRate(v, rate) {
+      try {
+        if (Math.abs(v.playbackRate - rate) > 0.001) v.playbackRate = rate;
+        var defRate = rate > 4.0 ? 1.0 : rate;
+        if (Math.abs(v.defaultPlaybackRate - defRate) > 0.001) v.defaultPlaybackRate = defRate;
+      } catch (e) {}
+    }
+    function scheduleRamp(v, st, target) {
+      if (st.rampTimer && st.rampTarget === target) return;
+      clearRamp(st);
+      var cur = v.playbackRate || 1;
+      var steps = [];
+      if (cur <= 0.25) steps.push(1.0);
+      if (cur < 3.0 && target > 3.0) steps.push(3.0);
+      if (cur < 6.0 && target > 6.0) steps.push(6.0);
+      steps.push(target);
+      st.rampTarget = target;
+      var idx = 0;
+      function nextStep() {
+        if (st.slowActive || st.target !== target) {
+          clearRamp(st);
+          return;
+        }
+        var r = steps[idx++];
+        setNativeRate(v, r);
+        if (idx < steps.length) {
+          st.rampTimer = setTimeout(nextStep, 80);
+        } else {
+          clearRamp(st);
+          st.lastPlayTime = v.currentTime;
+          st.lastPlayWall = Date.now();
+        }
+      }
+      nextStep();
+    }
+    function applyVideo(v, target, loopOn, muteOn) {
       var st = S.vids.get(v);
       if (!st) {
         st = {
           timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
-          onLoadStart: null, onEnded: null, target: target
+          onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
+          onMuteGuard: null, muteManaged: false, rampTimer: null, rampTarget: null,
+          lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
         };
         S.vids.set(v, st);
       }
       st.target = target;
+      applyLoop(v, st, loopOn);
+      applyMute(v, st, muteOn);
       if (target < NATIVE_MIN - 1e-9) {
+        clearRamp(st);
+        st.lastPlayWall = 0;
         startSlow(v, st);
       } else {
         if (st.slowActive || st.timer) stopSlow(v, st);
-        try {
-          if (Math.abs(v.playbackRate - target) > 0.001) v.playbackRate = target;
-          if (Math.abs(v.defaultPlaybackRate - target) > 0.001) v.defaultPlaybackRate = target;
-        } catch (e) {}
+        if (st.rampTimer && st.rampTarget === target) return;
+        if (target >= 6.0 && v.readyState < 2) {
+          clearRamp(st);
+          st.lastPlayWall = 0;
+          setNativeRate(v, 1.0);
+          return;
+        }
+        var cur = v.playbackRate || 1;
+        if (target >= 6.0 && cur > 0 && (target / cur > 4.0) && Math.abs(cur - target) > 0.001) {
+          scheduleRamp(v, st, target);
+          return;
+        }
+        clearRamp(st);
+        setNativeRate(v, target);
+        if (target >= 6.0 && !v.paused && !v.ended && !v.seeking && v.readyState >= 2) {
+          var now = Date.now();
+          var ct = v.currentTime;
+          if (st.lastPlayWall && Math.abs(ct - st.lastPlayTime) < 1e-4) {
+            if (now - st.lastPlayWall >= 1400 && (!st.lastRecoverWall || now - st.lastRecoverWall >= 3000)) {
+              st.lastRecoverWall = now;
+              st.lastPlayWall = now;
+              setNativeRate(v, 1.0);
+              try {
+                if (!v.duration || !isFinite(v.duration) || ct + 0.002 < v.duration) {
+                  v.currentTime = ct + 0.001;
+                }
+              } catch (e) {}
+              scheduleRamp(v, st, target);
+              return;
+            }
+          } else {
+            st.lastPlayTime = ct;
+            st.lastPlayWall = now;
+          }
+        } else {
+          st.lastPlayTime = v.currentTime;
+          st.lastPlayWall = 0;
+        }
       }
     }
-    function apply(target) {
+    function apply(target, loopOn, muteOn) {
       if (typeof document === 'undefined') return -1;
       var list = document.querySelectorAll('video');
-      for (var i = 0; i < list.length; i++) applyVideo(list[i], target);
+      for (var i = 0; i < list.length; i++) applyVideo(list[i], target, loopOn, muteOn);
       return list.length;
     }
     if (!S.timer) {
-      S.timer = setInterval(function () { apply(S.rate); }, 800);
+      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute); }, 800);
     }
-    return apply(R);
+    return apply(R, L, M);
   })()`;
 }
 
@@ -364,7 +511,7 @@ function isTarget(conn) {
 }
 
 async function evaluateAgent(conn, contextId) {
-  const r = await conn.evaluate(agentExpression(desiredRate), contextId, 1800);
+  const r = await conn.evaluate(agentExpression(desiredRate, desiredLoop, desiredMute), contextId, 1800);
   if (!r.ok) {
     if (r.error && r.error.includes('Cannot find context')) {
       conn.videoCtx.delete(contextId);
@@ -475,10 +622,18 @@ function statusPayload() {
   return {
     ok: true,
     rate: desiredRate,
+    loop: desiredLoop,
+    mute: desiredMute,
     miniapps: targets.length,
     videos,
     connected: targets.length > 0,
   };
+}
+
+function parseBoolFlag(raw) {
+  if (raw === true || raw === 'true' || raw === '1' || raw === 1) return true;
+  if (raw === false || raw === 'false' || raw === '0' || raw === 0) return false;
+  return null;
 }
 
 function clampRate(rate) {
@@ -585,6 +740,19 @@ const httpServer = http.createServer(async (req, res) => {
     const rate = clampRate(desiredRate + delta);
     if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
     desiredRate = rate;
+    await tick(true);
+    sendJson(res, 200, statusPayload());
+    return;
+  }
+
+  if (req.method === 'POST' && (path === '/api/loop' || path === '/api/mute')) {
+    const key = path === '/api/loop' ? 'loop' : 'mute';
+    let body = {};
+    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+    const parsed = parseBoolFlag(url.searchParams.get(key) ?? body[key]);
+    if (parsed === null) { sendJson(res, 400, { ok: false, error: `invalid ${key}` }); return; }
+    if (key === 'loop') desiredLoop = parsed;
+    else desiredMute = parsed;
     await tick(true);
     sendJson(res, 200, statusPayload());
     return;

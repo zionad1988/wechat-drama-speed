@@ -22,9 +22,11 @@ LOG_DIR = os.path.join(ROOT, "logs")
 DATA_DIR = os.path.join(ROOT, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 2
+BRIDGE_VERSION = 6
 RATE_MIN, RATE_MAX = 0.01, 10.0
-DEFAULT_RATE = 0.0625
+DEFAULT_RATE = 1.0
+DEFAULT_LOOP = True
+DEFAULT_MUTE = True
 FINE_STEP = 0.01
 HOTKEY_STEP = 0.1
 
@@ -172,7 +174,7 @@ class BridgeServer:
                 pass
             self.log_handle = None
 
-    def start(self, init_rate=None):
+    def start(self, init_rate=None, init_loop=None, init_mute=None):
         info = self.health_info()
         if info is not None:
             if isinstance(info, dict) and info.get("version") == BRIDGE_VERSION:
@@ -199,6 +201,10 @@ class BridgeServer:
         env = os.environ.copy()
         if init_rate is not None:
             env["GB_INIT_RATE"] = str(init_rate)
+        if init_loop is not None:
+            env["GB_INIT_LOOP"] = "1" if init_loop else "0"
+        if init_mute is not None:
+            env["GB_INIT_MUTE"] = "1" if init_mute else "0"
         try:
             self.proc = subprocess.Popen(
                 [node, os.path.join(ROOT, "server", "bridge.cjs")],
@@ -531,15 +537,24 @@ class App:
         self.root = root
         self.cfg = load_config()
         self.rate = clamp_rate(self.cfg.get("rate", DEFAULT_RATE), DEFAULT_RATE)
+        self.loop = bool(self.cfg.get("loop", DEFAULT_LOOP))
+        self.mute = bool(self.cfg.get("mute", DEFAULT_MUTE))
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.status_busy = False
         self._rate_gen = 0
-        self._initial_sync_pending = False
+        self._loop_gen = 0
+        self._mute_gen = 0
+        self._initial_rate_pending = False
+        self._initial_loop_pending = False
+        self._initial_mute_pending = False
         self._closing = False
         self._notice_until = 0.0
         self._notice_sticky = False
-        self.last_status = {"connected": False, "miniapps": 0, "videos": 0, "rate": self.rate}
+        self.last_status = {
+            "connected": False, "miniapps": 0, "videos": 0,
+            "rate": self.rate, "loop": self.loop, "mute": self.mute,
+        }
         self.rate_buttons = {}
         self._drag_offset = None
 
@@ -549,11 +564,15 @@ class App:
         self.build_ui()
         self.restore_position()
 
-        if not self.bridge.start(init_rate=self.rate):
+        if not self.bridge.start(init_rate=self.rate, init_loop=self.loop, init_mute=self.mute):
             messagebox.showerror("绿泡泡短剧倍速", "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。")
         else:
-            self._initial_sync_pending = True
+            self._initial_rate_pending = True
+            self._initial_loop_pending = True
+            self._initial_mute_pending = True
             self.apply_saved_rate()
+            self.apply_saved_loop()
+            self.apply_saved_mute()
             self.injector.start()
 
         self.hotkeys = HotkeyThread(self.on_hotkey, self.on_hotkey_status)
@@ -586,14 +605,23 @@ class App:
                                     font=("Microsoft YaHei UI", 9))
         self.state_label.pack(side="left", padx=(12, 0))
 
-        close_btn = tk.Button(header, text="×", command=self.on_close, bg=COLORS["bg"], fg=COLORS["muted"],
-                              activebackground=COLORS["btn_hover"], activeforeground=COLORS["text"],
-                              relief="flat", bd=0, font=("Microsoft YaHei UI", 12), width=2, cursor="hand2")
-        close_btn.pack(side="right")
-        min_btn = tk.Button(header, text="—", command=self.minimize, bg=COLORS["bg"], fg=COLORS["muted"],
-                            activebackground=COLORS["btn_hover"], activeforeground=COLORS["text"],
-                            relief="flat", bd=0, font=("Microsoft YaHei UI", 10), width=2, cursor="hand2")
-        min_btn.pack(side="right")
+        self.loop_btn = tk.Button(
+            header, text="", command=self.toggle_loop, width=12,
+            bg=COLORS["btn"], fg=COLORS["text"],
+            activebackground=COLORS["active"], activeforeground="#ffffff",
+            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.loop_btn.pack(side="right", ipady=2)
+
+        self.mute_btn = tk.Button(
+            header, text="", command=self.toggle_mute, width=9,
+            bg=COLORS["btn"], fg=COLORS["text"],
+            activebackground=COLORS["active"], activeforeground="#ffffff",
+            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.mute_btn.pack(side="right", padx=(0, 6), ipady=2)
 
         row = tk.Frame(r, bg=COLORS["bg"])
         row.pack(fill="x", padx=10, pady=(8, 0))
@@ -617,7 +645,7 @@ class App:
         self.plus_btn = self.make_button(row, "＋0.01", lambda: self.adjust(FINE_STEP), width=6)
         self.plus_btn.pack(side="left", padx=(6, 0))
 
-        self.make_button(row, "重置 0.0625x", lambda: self.set_rate(0.0625), width=11).pack(side="left", padx=(8, 0))
+        self.make_button(row, "重置 1x", lambda: self.set_rate(DEFAULT_RATE), width=7).pack(side="left", padx=(8, 0))
 
         tk.Label(row, text="范围 0.01x ~ 10x · 回车应用", bg=COLORS["bg"], fg=COLORS["muted"],
                  font=("Microsoft YaHei UI", 8)).pack(side="right")
@@ -646,6 +674,8 @@ class App:
             widget.bind("<B1-Motion>", self.on_drag)
 
         self.highlight_rate()
+        self.update_loop_button()
+        self.update_mute_button()
 
     def make_button(self, parent, text, command, width=5):
         return tk.Button(parent, text=text, command=command, width=width, bg=COLORS["btn"], fg=COLORS["text"],
@@ -742,37 +772,104 @@ class App:
         except Exception as e:
             log("save_position error:", e)
 
-    def minimize(self):
-        self.root.iconify()
-
     # ---- actions ----
+    def _current_gens(self):
+        return self._rate_gen, self._loop_gen, self._mute_gen
+
+    def _update_toggle_button(self, button, label, active):
+        if active:
+            button.configure(
+                text="%s：开" % label,
+                bg=COLORS["active"],
+                fg="#ffffff",
+                font=("Microsoft YaHei UI", 9, "bold"),
+            )
+        else:
+            button.configure(
+                text="%s：关" % label,
+                bg=COLORS["btn"],
+                fg=COLORS["text"],
+                font=("Microsoft YaHei UI", 9),
+            )
+
+    def update_loop_button(self):
+        self._update_toggle_button(self.loop_btn, "单集循环", self.loop)
+
+    def update_mute_button(self):
+        self._update_toggle_button(self.mute_btn, "静音", self.mute)
+
+    def apply_saved_loop(self):
+        self.set_loop(self.loop, save=False, clear_initial=True)
+
+    def apply_saved_mute(self):
+        self.set_mute(self.mute, save=False, clear_initial=True)
+
+    def toggle_loop(self):
+        self.set_loop(not self.loop, save=True)
+
+    def toggle_mute(self):
+        self.set_mute(not self.mute, save=True)
+
+    def _set_flag(self, key, path, gen_attr, btn_updater, done_kind, value, save=True, clear_initial=False):
+        value = bool(value)
+        setattr(self, gen_attr, getattr(self, gen_attr) + 1)
+        gens = self._current_gens()
+        setattr(self, key, value)
+        btn_updater()
+        if save:
+            self.cfg[key] = value
+            save_config(self.cfg)
+        threading.Thread(
+            target=self._post_flag_bg,
+            args=(path, {key: value}, gens, done_kind if clear_initial else None),
+            daemon=True,
+        ).start()
+
+    def _post_flag_bg(self, path, payload, gens, done_kind=None):
+        try:
+            result = api(path, "POST", payload)
+            self.events.put(("status", (*gens, result)))
+        except Exception as e:
+            log("post %s failed:" % path, e)
+        finally:
+            if done_kind:
+                self.events.put((done_kind, None))
+
+    def set_loop(self, value, save=True, clear_initial=False):
+        self._set_flag("loop", "/api/loop", "_loop_gen", self.update_loop_button,
+                       "initial_loop_done", value, save=save, clear_initial=clear_initial)
+
+    def set_mute(self, value, save=True, clear_initial=False):
+        self._set_flag("mute", "/api/mute", "_mute_gen", self.update_mute_button,
+                       "initial_mute_done", value, save=save, clear_initial=clear_initial)
+
     def apply_saved_rate(self):
         self.set_rate(self.rate, save=False, clear_initial=True, force_entry=True)
 
     def set_rate(self, value, save=True, clear_initial=False, force_entry=True):
         value = clamp_rate(value, self.rate)
         self._rate_gen += 1
-        gen = self._rate_gen
+        gens = self._current_gens()
         self.rate = value
         self.highlight_rate(force_entry=force_entry)
         if save:
             self.cfg["rate"] = value
             save_config(self.cfg)
-        threading.Thread(target=self._set_rate_bg, args=(value, gen, clear_initial), daemon=True).start()
+        threading.Thread(target=self._set_rate_bg, args=(value, gens, clear_initial), daemon=True).start()
 
-    def _set_rate_bg(self, value, gen, clear_initial=False):
+    def _set_rate_bg(self, value, gens, clear_initial=False):
         try:
             result = api("/api/speed", "POST", {"rate": value})
-            self.events.put(("status", (gen, result)))
+            self.events.put(("status", (*gens, result)))
         except Exception as e:
             log("set rate failed:", e)
         finally:
             if clear_initial:
-                self.events.put(("initial_sync_done", None))
+                self.events.put(("initial_rate_done", None))
 
     def adjust(self, delta):
         if delta == 0:
-            self.set_rate(0.0625)
+            self.set_rate(DEFAULT_RATE)
         else:
             self.set_rate(self.rate + delta)
 
@@ -786,15 +883,15 @@ class App:
     def refresh_status(self):
         if not self.status_busy and not self._closing:
             self.status_busy = True
-            gen = self._rate_gen
-            threading.Thread(target=self._refresh_status_bg, args=(gen,), daemon=True).start()
+            gens = self._current_gens()
+            threading.Thread(target=self._refresh_status_bg, args=(gens,), daemon=True).start()
         if not self._closing:
             self.root.after(1000, self.refresh_status)
 
-    def _refresh_status_bg(self, gen):
+    def _refresh_status_bg(self, gens):
         try:
             status = api("/api/status", timeout=1.2)
-            self.events.put(("status", (gen, status)))
+            self.events.put(("status", (*gens, status)))
         except Exception:
             self.events.put(("bridge_down", None))
         finally:
@@ -804,16 +901,20 @@ class App:
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                if kind == "initial_sync_done":
-                    self._initial_sync_pending = False
+                if kind == "initial_rate_done":
+                    self._initial_rate_pending = False
+                elif kind == "initial_loop_done":
+                    self._initial_loop_pending = False
+                elif kind == "initial_mute_done":
+                    self._initial_mute_pending = False
                 elif kind == "hotkey":
                     self.adjust(data)
                 elif kind == "hotkey_status":
                     self.hotkey_label.configure(
                         text=("Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置" if data else "快捷键注册失败（可能被其他软件占用）"))
                 elif kind == "status" and data:
-                    gen, status = data
-                    self.apply_status(gen, status)
+                    r_gen, l_gen, m_gen, status = data
+                    self.apply_status(r_gen, l_gen, m_gen, status)
                 elif kind == "bridge_down":
                     self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
                     if time.monotonic() >= self._notice_until and not self._notice_sticky:
@@ -838,12 +939,22 @@ class App:
         if not self._closing:
             self.root.after(100, self.poll_events)
 
-    def apply_status(self, gen, status):
+    def apply_status(self, r_gen, l_gen, m_gen, status):
         self.last_status = status
         server_rate = clamp_rate(status.get("rate", self.rate), self.rate)
-        if gen == self._rate_gen and not self._initial_sync_pending and abs(server_rate - self.rate) > 0.001:
+        if r_gen == self._rate_gen and not self._initial_rate_pending and abs(server_rate - self.rate) > 0.001:
             self.rate = server_rate
             self.highlight_rate(force_entry=False)
+        if "loop" in status:
+            server_loop = bool(status.get("loop"))
+            if l_gen == self._loop_gen and not self._initial_loop_pending and server_loop != self.loop:
+                self.loop = server_loop
+                self.update_loop_button()
+        if "mute" in status:
+            server_mute = bool(status.get("mute"))
+            if m_gen == self._mute_gen and not self._initial_mute_pending and server_mute != self.mute:
+                self.mute = server_mute
+                self.update_mute_button()
         show_routine_detail = (not self._notice_sticky) and (time.monotonic() >= self._notice_until)
         if status.get("connected"):
             videos = int(status.get("videos", 0))
@@ -852,8 +963,18 @@ class App:
             else:
                 self.state_label.configure(text="已连接 · 等待视频…", fg="#ffd166")
             if show_routine_detail:
+                flags = []
+                if self.loop:
+                    flags.append("单集循环中")
+                if self.mute:
+                    flags.append("已静音")
                 if self.rate < 0.0625:
-                    self.detail_label.configure(text="极慢模式：0.01–0.06x 使用逐帧慢放（无音频）", fg=COLORS["muted"])
+                    msg = "极慢模式：0.01–0.06x 使用逐帧慢放（无音频）"
+                    if flags:
+                        msg += " · " + " · ".join(flags)
+                    self.detail_label.configure(text=msg, fg=COLORS["muted"])
+                elif flags:
+                    self.detail_label.configure(text=" · ".join(flags) + " · 切换剧集自动保持", fg=COLORS["muted"])
                 else:
                     self.detail_label.configure(text="切换剧集自动保持倍速", fg=COLORS["muted"])
         else:
