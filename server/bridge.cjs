@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 6;
+const BRIDGE_VERSION = 7;
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
@@ -189,10 +189,24 @@ cdpWss.on('error', (e) => {
 });
 cdpWss.on('connection', (ws) => {
   externalCdpClients.add(ws);
+  ws.on('error', (e) => log('[cdp] client error', e.message));
   ws.on('message', (data) => {
     const text = data.toString();
+    let encoded;
+    try {
+      encoded = encodeCdp(text);
+    } catch (e) {
+      log('[cdp] encode error', e.message);
+      return;
+    }
     for (const conn of miniapps) {
-      if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(encodeCdp(text), { binary: true });
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        try {
+          conn.ws.send(encoded, { binary: true });
+        } catch (e) {
+          log(`[miniapp:${conn.id}] cdp forward error`, e.message);
+        }
+      }
     }
   });
   ws.on('close', () => externalCdpClients.delete(ws));
@@ -295,6 +309,7 @@ function agentExpression(rate, loop, mute) {
         var dt = (now - st.last) / 1000;
         st.last = now;
         if (dt <= 0 || !st.wasPlaying || st.finishingEnded) return;
+        if (dt > 0.5) dt = 0.5;
         if (v.seeking || v.readyState < 2) return;
         var t = v.currentTime + dt * st.target;
         var d = v.duration;
@@ -510,8 +525,8 @@ function isTarget(conn) {
   return conn.appid === TARGET_APPID;
 }
 
-async function evaluateAgent(conn, contextId) {
-  const r = await conn.evaluate(agentExpression(desiredRate, desiredLoop, desiredMute), contextId, 1800);
+async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
+  const r = await conn.evaluate(agentExpression(desiredRate, desiredLoop, desiredMute), contextId, timeoutMs);
   if (!r.ok) {
     if (r.error && r.error.includes('Cannot find context')) {
       conn.videoCtx.delete(contextId);
@@ -572,16 +587,23 @@ async function runTick(force = false) {
       const prevMax = conn.maxContextId;
       let misses = 0;
       const probeLimit = Math.min(64, prevMax + 16);
-      for (let cid = prevMax + 1; cid <= probeLimit; cid++) {
-        const extra = await evaluateAgent(conn, cid);
-        if (extra.ok) {
-          misses = 0;
-          if (cid > conn.maxContextId) conn.maxContextId = Math.min(64, cid + 4);
-          if (extra.count > 0) total += extra.count;
-        } else if (extra.missing) {
-          misses++;
-          if (misses >= 6) break;
+      for (let baseCid = prevMax + 1; baseCid <= probeLimit; baseCid += 4) {
+        const batch = [];
+        for (let cid = baseCid; cid < baseCid + 4 && cid <= probeLimit; cid++) batch.push(cid);
+        const extras = await Promise.all(batch.map(async (cid) => ({ cid, ...(await evaluateAgent(conn, cid, 700)) })));
+        let aborted = false;
+        for (const extra of extras) {
+          if (extra.ok) {
+            misses = 0;
+            if (extra.cid > conn.maxContextId) conn.maxContextId = Math.min(64, extra.cid + 4);
+            if (extra.count > 0) total += extra.count;
+          } else if (extra.missing) {
+            misses++;
+          } else {
+            aborted = true;
+          }
         }
+        if (aborted || misses >= 6) break;
       }
     }
     conn.videoCount = total;
@@ -697,68 +719,77 @@ refresh();setInterval(refresh,1000);
 </script></body></html>`;
 
 const httpServer = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', 'http://127.0.0.1');
-  const path = url.pathname;
+  try {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const path = url.pathname;
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204, HTTP_HEADERS);
-    res.end();
-    return;
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, HTTP_HEADERS);
+      res.end();
+      return;
+    }
+
+    if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(CONTROL_HTML);
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/status') {
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/health') {
+      sendJson(res, 200, { ok: true, version: BRIDGE_VERSION });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/speed') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const rate = clampRate(url.searchParams.get('rate') ?? body.rate);
+      if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid rate' }); return; }
+      desiredRate = rate;
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/adjust') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const delta = Number(url.searchParams.get('delta') ?? body.delta ?? 0);
+      const rate = clampRate(desiredRate + delta);
+      if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
+      desiredRate = rate;
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && (path === '/api/loop' || path === '/api/mute')) {
+      const key = path === '/api/loop' ? 'loop' : 'mute';
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const parsed = parseBoolFlag(url.searchParams.get(key) ?? body[key]);
+      if (parsed === null) { sendJson(res, 400, { ok: false, error: `invalid ${key}` }); return; }
+      if (key === 'loop') desiredLoop = parsed;
+      else desiredMute = parsed;
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    sendJson(res, 404, { ok: false, error: 'not found' });
+  } catch (e) {
+    log('[http] request error', e && e.message ? e.message : String(e));
+    if (!res.headersSent) {
+      try { sendJson(res, 400, { ok: false, error: 'bad request' }); } catch {}
+    } else {
+      try { res.end(); } catch {}
+    }
   }
-
-  if (req.method === 'GET' && (path === '/' || path === '/index.html')) {
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-    res.end(CONTROL_HTML);
-    return;
-  }
-
-  if (req.method === 'GET' && path === '/api/status') {
-    sendJson(res, 200, statusPayload());
-    return;
-  }
-
-  if (req.method === 'GET' && path === '/api/health') {
-    sendJson(res, 200, { ok: true, version: BRIDGE_VERSION });
-    return;
-  }
-
-  if (req.method === 'POST' && path === '/api/speed') {
-    let body = {};
-    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-    const rate = clampRate(url.searchParams.get('rate') ?? body.rate);
-    if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid rate' }); return; }
-    desiredRate = rate;
-    await tick(true);
-    sendJson(res, 200, statusPayload());
-    return;
-  }
-
-  if (req.method === 'POST' && path === '/api/adjust') {
-    let body = {};
-    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-    const delta = Number(url.searchParams.get('delta') ?? body.delta ?? 0);
-    const rate = clampRate(desiredRate + delta);
-    if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
-    desiredRate = rate;
-    await tick(true);
-    sendJson(res, 200, statusPayload());
-    return;
-  }
-
-  if (req.method === 'POST' && (path === '/api/loop' || path === '/api/mute')) {
-    const key = path === '/api/loop' ? 'loop' : 'mute';
-    let body = {};
-    try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-    const parsed = parseBoolFlag(url.searchParams.get(key) ?? body[key]);
-    if (parsed === null) { sendJson(res, 400, { ok: false, error: `invalid ${key}` }); return; }
-    if (key === 'loop') desiredLoop = parsed;
-    else desiredMute = parsed;
-    await tick(true);
-    sendJson(res, 200, statusPayload());
-    return;
-  }
-
-  sendJson(res, 404, { ok: false, error: 'not found' });
 });
 
 httpServer.on('error', (e) => {

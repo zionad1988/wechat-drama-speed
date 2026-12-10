@@ -198,17 +198,95 @@ const handleOnLoadStart = (a1, config) => {
     return true;
 };
 
-const patchClassicDevtools = (base, config) => {
-    // WMPF 14315 already targets ws://localhost:9421. OnLoadStart only calls the
-    // devtools starter when its bool argument is 1, and that starter returns
-    // immediately unless the object flag at +0x29 is 1. Force both. Do not rewrite
-    // the scene struct; that path crashes this version.
-    const flagOffset = config.ClassicDebugFlagOffset || 0x29;
+const patchClassicDevtools = (mainModule, config) => {
+    // WMPF 14315 already targets ws://localhost:9421. OnLoadStart calls the
+    // devtools starter only when its bool is 1, and that starter returns unless
+    // the object flag at +0x29 is 1. Forcing both on every load, including
+    // repeats and other miniapps, exits WeChatAppEx. Arm the drama container
+    // once. Do not rewrite the scene struct; that path crashes this version.
+    const base = mainModule.base;
+    const moduleEnd = base.add(mainModule.size);
+    const flagOffset = config.ClassicDebugFlagOffset ?? 0x29;
+    const targetAppId = config.TargetAppId || "wx404dde55fb12df78";
+    const appOwnerOffset = config.ClassicAppOwnerOffset ?? 0x38;
+    const appIdOffset = config.ClassicAppIdOffset ?? 0x38;
+    const titleOffset = config.ClassicTitleOffset ?? 0xf8;
+    const devOffset = config.ClassicDevOffset ?? 0x4f8;
+    const inModule = (value) =>
+        !value.isNull() && value.compare(base) >= 0 && value.compare(moduleEnd) < 0;
+
+    const readSso = (slot) => {
+        if (!slot || slot.isNull()) return "";
+        const marker = slot.add(23).readS8();
+        if (marker < 0) {
+            const lenVal = slot.add(8).readU64();
+            if (lenVal.compare(0) <= 0 || lenVal.compare(180) > 0) return "";
+            const dataPtr = slot.readPointer();
+            if (dataPtr.isNull()) return "";
+            return dataPtr.readUtf8String(lenVal.toNumber()) || "";
+        }
+        if (marker <= 0 || marker > 22) return "";
+        return slot.readUtf8String(marker) || "";
+    };
+    const describe = (container) => {
+        let appid = "";
+        let title = "";
+        if (!container || container.isNull()) return { appid, title };
+        try {
+            const owner = container.add(appOwnerOffset).readPointer();
+            if (!owner.isNull()) {
+                appid = readSso(owner.add(appIdOffset));
+            }
+        } catch (_) {}
+        try {
+            title = readSso(container.add(titleOffset));
+        } catch (_) {}
+        return { appid, title };
+    };
+    const isDrama = (info) =>
+        info.appid === targetAppId || info.title.indexOf("绿泡泡短剧") !== -1;
+    const devPointer = (container) => {
+        if (!container || container.isNull()) return ptr(0);
+        const owner = container.add(appOwnerOffset).readPointer();
+        if (owner.isNull()) return ptr(0);
+        const dev = owner.add(devOffset).readPointer();
+        if (dev.isNull() || !inModule(dev.readPointer())) return ptr(0);
+        return dev;
+    };
+
+    const armed = new Set();
+    const opened = new Set();
+    const remember = (set, key) => {
+        set.add(key);
+        if (set.size > 128) {
+            const first = set.values().next().value;
+            if (first !== undefined) set.delete(first);
+        }
+    };
     Interceptor.attach(base.add(config.LoadStartHookOffset), {
         onEnter(args) {
-            const enabled = args[1].and(0xff).toInt32() === 1;
-            send(`[hook] classic OnLoadStart this=${args[0]} flag=${enabled ? 1 : 0}`);
-            if (!enabled) {
+            let info = { appid: "", title: "" };
+            let dev = ptr(0);
+            try {
+                info = describe(args[0]);
+                if (isDrama(info)) dev = devPointer(args[0]);
+            } catch (e) {
+                send(`[hook] classic OnLoadStart read error: ${e}`);
+                return;
+            }
+            const key = dev.isNull() ? "" : dev.toString();
+            const drama = isDrama(info);
+            send(
+                `[hook] classic OnLoadStart appid=${info.appid || "-"} title=${info.title || "-"} ` +
+                `drama=${drama ? 1 : 0} dev=${key || "-"}`,
+            );
+            if (!drama || !key) return;
+            if (armed.has(key)) {
+                args[1] = args[1].and(ptr("0xffffffffffffff00"));
+                return;
+            }
+            remember(armed, key);
+            if (args[1].and(0xff).toInt32() !== 1) {
                 args[1] = args[1].and(ptr("0xffffffffffffff00")).or(1);
             }
         },
@@ -216,10 +294,17 @@ const patchClassicDevtools = (base, config) => {
     Interceptor.attach(base.add(config.ClassicDevtoolsOffset), {
         onEnter(args) {
             try {
-                if (!args[0].isNull()) {
-                    args[0].add(flagOffset).writeU8(1);
-                    send("[hook] classic devtools enabled");
+                if (args[0].isNull()) return;
+                const key = args[0].toString();
+                if (!armed.has(key)) return;
+                if (opened.has(key)) {
+                    args[0].add(flagOffset).writeU8(0);
+                    send("[hook] classic devtools repeat skipped");
+                    return;
                 }
+                remember(opened, key);
+                args[0].add(flagOffset).writeU8(1);
+                send("[hook] classic devtools enabled once");
             } catch (e) {
                 send(`[hook] classic debug flag error: ${e}`);
             }
@@ -280,7 +365,7 @@ const main = () => {
         }
         try {
             if (config.ClassicDevtoolsOffset) {
-                patchClassicDevtools(mainModule.base, config);
+                patchClassicDevtools(mainModule, config);
             } else {
                 patchOnLoadStart(mainModule.base, config);
             }

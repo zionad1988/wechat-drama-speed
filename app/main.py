@@ -22,13 +22,14 @@ LOG_DIR = os.path.join(ROOT, "logs")
 DATA_DIR = os.path.join(ROOT, "data")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 6
+BRIDGE_VERSION = 7
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
 DEFAULT_MUTE = True
 FINE_STEP = 0.01
 HOTKEY_STEP = 0.1
+ATTACH_GRACE = 4.5
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -37,13 +38,24 @@ _log_lock = threading.Lock()
 _log_file = None
 
 
+def _rotate_log_if_large(path, max_bytes=2 * 1024 * 1024):
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= max_bytes:
+            backup = path + ".1"
+            os.replace(path, backup)
+    except Exception:
+        pass
+
+
 def log(*args):
     global _log_file
     text = time.strftime("%H:%M:%S ") + " ".join(str(a) for a in args)
     with _log_lock:
         try:
             if _log_file is None:
-                _log_file = open(os.path.join(LOG_DIR, "app.log"), "a", encoding="utf-8", errors="replace")
+                path = os.path.join(LOG_DIR, "app.log")
+                _rotate_log_if_large(path)
+                _log_file = open(path, "a", encoding="utf-8", errors="replace")
             _log_file.write(text + "\n")
             _log_file.flush()
         except Exception:
@@ -59,11 +71,18 @@ def load_config():
 
 
 def save_config(cfg):
+    tmp_path = CONFIG_PATH + ".tmp"
     try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, CONFIG_PATH)
     except Exception as e:
         log("save_config error:", e)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
 
 
 def is_admin():
@@ -112,7 +131,7 @@ def clamp_rate(value, fallback=DEFAULT_RATE):
     return round(max(RATE_MIN, min(RATE_MAX, n)), 4)
 
 
-def api(path, method="GET", payload=None, timeout=2.0):
+def api(path, method="GET", payload=None, timeout=4.5):
     data = None
     headers = {}
     if payload is not None:
@@ -151,7 +170,7 @@ class BridgeServer:
                 if not name.startswith("node"):
                     continue
                 cmdline = " ".join(p.info.get("cmdline") or [])
-                if target in os.path.normcase(cmdline) or "bridge.cjs" in cmdline:
+                if target in os.path.normcase(cmdline):
                     log("stopping outdated bridge pid=", p.info["pid"])
                     p.terminate()
                     stopped = True
@@ -194,7 +213,9 @@ class BridgeServer:
         if not node:
             log("node.exe not found")
             return False
-        self.log_handle = open(os.path.join(LOG_DIR, "bridge.log"), "a", encoding="utf-8", errors="replace")
+        bridge_log = os.path.join(LOG_DIR, "bridge.log")
+        _rotate_log_if_large(bridge_log)
+        self.log_handle = open(bridge_log, "a", encoding="utf-8", errors="replace")
         flags = 0
         if os.name == "nt":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
@@ -282,9 +303,12 @@ class Injector(threading.Thread):
                 for pid in list(self.failed.keys()):
                     if pid not in main_set:
                         self.failed.pop(pid, None)
+                had_sessions = bool(self.sessions)
                 for pid in list(self.sessions.keys()):
                     if pid not in main_set or not self.alive(pid):
                         self.detach(pid)
+                if had_sessions and not self.sessions:
+                    self.emit("inject_detached", None)
                 now = time.time()
                 if now < self._attach_block_until:
                     self.stop_event.wait(0.5)
@@ -377,7 +401,7 @@ class Injector(threading.Thread):
         detector.load()
         deadline = time.time() + 180
         while not state["done"] and time.time() < deadline and not self.stop_event.is_set():
-            time.sleep(0.3)
+            self.stop_event.wait(0.3)
         try:
             detector.unload()
         except Exception:
@@ -440,6 +464,8 @@ class Injector(threading.Thread):
                 raise RuntimeError(hook_state["error"])
             self.sessions[pid] = (session, script)
             self.failed.pop(pid, None)
+            self._closed_hits = 0
+            self._attach_block_until = 0.0
             self.emit("inject", "已注入微信进程 PID %d (WMPF %d)" % (pid, version))
             log("attached pid=", pid, "wmpf=", version)
         except Exception as e:
@@ -456,8 +482,8 @@ class Injector(threading.Thread):
             delay = 15.0 if is_perm_err else min(30.0, (2.0, 5.0, 15.0, 30.0)[min(attempts - 1, 3)])
             if "connection is closed" in err_lower:
                 self._closed_hits += 1
-                delay = 20.0 if self._closed_hits < 3 else 180.0
-                self._attach_block_until = time.time() + delay
+                delay = min(90.0, 10.0 * (2 ** min(self._closed_hits - 1, 3)))
+                self._attach_block_until = time.time() + min(15.0, 3.0 * self._closed_hits)
             self.failed[pid] = (attempts, time.time() + delay)
             if is_perm_err and not is_admin():
                 self.emit("inject_perm", "微信以管理员权限运行，请关闭后右键「以管理员身份运行」启动.bat")
@@ -562,6 +588,14 @@ class App:
         self._closing = False
         self._notice_until = 0.0
         self._notice_sticky = False
+        self.script_state = "starting"
+        self._bridge_down = False
+        self._window_open = False
+        self._window_checked = False
+        self._window_since = None
+        self._ready_at = None
+        self._open_when_ready = None
+        self._restart_needed = False
         self.last_status = {
             "connected": False, "miniapps": 0, "videos": 0,
             "rate": self.rate, "loop": self.loop, "mute": self.mute,
@@ -590,6 +624,7 @@ class App:
         self.hotkeys.start()
 
         self.root.after(100, self.poll_events)
+        self.root.after(200, self.poll_drama_window)
         self.root.after(500, self.refresh_status)
 
     # ---- UI ----
@@ -604,7 +639,7 @@ class App:
             r.attributes("-alpha", 0.97)
         except Exception:
             pass
-        width, height = 700, 214
+        width, height = 700, 240
         r.geometry("%dx%d" % (width, height))
 
         header = tk.Frame(r, bg=COLORS["bg"], height=30)
@@ -615,6 +650,18 @@ class App:
         self.state_label = tk.Label(header, text="等待短剧窗口…", bg=COLORS["bg"], fg=COLORS["muted"],
                                     font=("Microsoft YaHei UI", 9))
         self.state_label.pack(side="left", padx=(12, 0))
+
+        hint = tk.Frame(r, bg=COLORS["bg"])
+        hint.pack(fill="x", padx=10, pady=(6, 0))
+        self.script_label = tk.Label(hint, text="脚本：准备中", bg=COLORS["bg"], fg="#ffd166",
+                                     font=("Microsoft YaHei UI", 9))
+        self.script_label.pack(side="left")
+        self.window_label = tk.Label(hint, text="短剧窗口：检测中", bg=COLORS["bg"], fg=COLORS["muted"],
+                                     font=("Microsoft YaHei UI", 9))
+        self.window_label.pack(side="left", padx=(18, 0))
+        self.restart_label = tk.Label(hint, text="重启短剧：检测中", bg=COLORS["bg"], fg=COLORS["muted"],
+                                      font=("Microsoft YaHei UI", 9))
+        self.restart_label.pack(side="left", padx=(18, 0))
 
         self.loop_btn = tk.Button(
             header, text="", command=self.toggle_loop, width=12,
@@ -680,7 +727,7 @@ class App:
                                      fg=COLORS["muted"], font=("Microsoft YaHei UI", 8))
         self.hotkey_label.pack(side="right")
 
-        for widget in (r, header, title):
+        for widget in (r, header, title, hint, self.script_label, self.window_label, self.restart_label):
             widget.bind("<Button-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.on_drag)
 
@@ -924,31 +971,155 @@ class App:
                     self.hotkey_label.configure(
                         text=("Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置" if data else "快捷键注册失败（可能被其他软件占用）"))
                 elif kind == "status" and data:
+                    self._bridge_down = False
                     r_gen, l_gen, m_gen, status = data
                     self.apply_status(r_gen, l_gen, m_gen, status)
                 elif kind == "bridge_down":
+                    self._bridge_down = True
                     self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
                     if time.monotonic() >= self._notice_until and not self._notice_sticky:
                         self.detail_label.configure(text="请重新启动插件", fg=COLORS["muted"])
+                    self.update_status_line()
                 elif kind == "inject_busy":
                     self._notice_sticky = True
+                    if self.script_state != "ready":
+                        self.script_state = "adapting"
                     self.detail_label.configure(text=str(data), fg="#ffd166")
+                    self.update_status_line()
                 elif kind == "inject_perm":
                     self._notice_sticky = True
+                    self.script_state = "error"
+                    self._ready_at = None
                     self.state_label.configure(text="需要管理员权限", fg="#ff8a80")
                     self.detail_label.configure(text=str(data), fg="#ff8a80")
+                    self.update_status_line()
                 elif kind == "inject":
                     self._notice_sticky = False
                     self._notice_until = time.monotonic() + 3.5
-                    self.detail_label.configure(text=str(data), fg=COLORS["muted"])
+                    text = str(data)
+                    if text.startswith("已注入"):
+                        first_ready = self._ready_at is None
+                        self.script_state = "ready"
+                        if first_ready or not self.last_status.get("connected"):
+                            self._ready_at = time.monotonic()
+                            if first_ready and self._window_checked:
+                                self._open_when_ready = self._window_open
+                    self.detail_label.configure(text=text, fg=COLORS["muted"])
+                    self.update_status_line()
+                elif kind == "inject_detached":
+                    self.script_state = "starting"
+                    self._ready_at = None
+                    self._open_when_ready = None
+                    self.update_status_line()
                 elif kind == "inject_error":
                     self._notice_sticky = False
                     self._notice_until = time.monotonic() + 8.0
+                    self.script_state = "error"
+                    self._ready_at = None
                     self.detail_label.configure(text=str(data), fg="#ff8a80")
+                    self.update_status_line()
         except queue.Empty:
             pass
         if not self._closing:
             self.root.after(100, self.poll_events)
+
+    def poll_drama_window(self):
+        open_now = find_drama_window() is not None
+        now = time.monotonic()
+        if open_now:
+            if self._window_since is None:
+                self._window_since = now
+        else:
+            self._window_since = None
+            if self._open_when_ready:
+                self._open_when_ready = False
+        self._window_open = open_now
+        self._window_checked = True
+        if self.script_state == "ready" and self._open_when_ready is None:
+            self._open_when_ready = open_now
+        self.update_status_line()
+        if not self.last_status.get("connected") and not self._bridge_down and not self._notice_sticky:
+            if time.monotonic() >= self._notice_until:
+                fg = "#ffd166" if self._restart_needed else COLORS["muted"]
+                self.detail_label.configure(text=self._waiting_detail(), fg=fg)
+        if not self._closing:
+            self.root.after(800, self.poll_drama_window)
+
+    def _restart_decision(self):
+        if self.last_status.get("connected"):
+            return "重启短剧：不需要", COLORS["green"], False
+        if self.script_state == "error":
+            return "重启短剧：先恢复脚本", "#ff8a80", False
+        if self.script_state != "ready":
+            return "重启短剧：等脚本就绪", "#ffd166", False
+        if self._open_when_ready and self._window_open:
+            return "重启短剧：需要，请关闭后重开", "#ff8a80", True
+        now = time.monotonic()
+        since = self._ready_at or now
+        if self._window_since is not None:
+            since = max(since, self._window_since)
+        if now - since < ATTACH_GRACE:
+            return "重启短剧：正在接入…", "#ffd166", False
+        return "重启短剧：需要，请关闭后重开", "#ff8a80", True
+
+    def _waiting_caption(self):
+        if self.script_state == "error":
+            return "脚本未就绪", "#ff8a80"
+        if self.script_state == "adapting":
+            return "脚本适配中…", "#ffd166"
+        if self.script_state != "ready":
+            return "脚本准备中…", "#ffd166"
+        if self._restart_needed:
+            return "短剧已打开 · 请关闭后重开", "#ff8a80"
+        if self._window_open:
+            return "短剧已打开 · 正在接入…", "#ffd166"
+        return "等待短剧窗口…", COLORS["muted"]
+
+    def _waiting_detail(self):
+        if self.script_state == "error":
+            return "脚本还没挂上，短剧窗口先不用重开"
+        if self.script_state != "ready":
+            return "脚本就绪后才能判断要不要重开短剧窗口"
+        if self._restart_needed:
+            return "调试通道要在短剧窗口打开时接入，请先关掉「绿泡泡短剧」再打开"
+        if self._window_open:
+            return "短剧窗口已打开，正在等待调试通道"
+        return "在微信中打开「绿泡泡短剧」"
+
+    def update_status_line(self):
+        if not hasattr(self, "script_label"):
+            return
+        script_text, script_fg = {
+            "ready": ("脚本：已就绪", COLORS["green"]),
+            "adapting": ("脚本：适配中", "#ffd166"),
+            "error": ("脚本：未就绪", "#ff8a80"),
+        }.get(self.script_state, ("脚本：准备中", "#ffd166"))
+        if not self._window_checked:
+            window_text, window_fg = "短剧窗口：检测中", COLORS["muted"]
+            restart_text, restart_fg = "重启短剧：检测中", COLORS["muted"]
+            self._restart_needed = False
+        elif self._window_open:
+            window_text = "短剧窗口：已打开"
+            restart_text, restart_fg, self._restart_needed = self._restart_decision()
+            window_fg = COLORS["green"] if self.last_status.get("connected") else (
+                "#ff8a80" if self._restart_needed else "#ffd166"
+            )
+        else:
+            window_text, window_fg = "短剧窗口：未打开", COLORS["muted"]
+            if self.script_state == "error":
+                restart_text, restart_fg = "重启短剧：先恢复脚本", "#ff8a80"
+            elif self.last_status.get("connected"):
+                restart_text, restart_fg = "重启短剧：不需要", COLORS["green"]
+            else:
+                restart_text, restart_fg = "重启短剧：不需要", COLORS["green"]
+            self._restart_needed = False
+        self.script_label.configure(text=script_text, fg=script_fg)
+        self.window_label.configure(text=window_text, fg=window_fg)
+        self.restart_label.configure(text=restart_text, fg=restart_fg)
+        if self._bridge_down or self._notice_sticky or self.last_status.get("connected"):
+            return
+        caption, color = self._waiting_caption()
+        self.state_label.configure(text=caption, fg=color)
 
     def apply_status(self, r_gen, l_gen, m_gen, status):
         self.last_status = status
@@ -988,11 +1159,10 @@ class App:
                     self.detail_label.configure(text=" · ".join(flags) + " · 切换剧集自动保持", fg=COLORS["muted"])
                 else:
                     self.detail_label.configure(text="切换剧集自动保持倍速", fg=COLORS["muted"])
-        else:
-            if not self._notice_sticky:
-                self.state_label.configure(text="等待短剧窗口…", fg=COLORS["muted"])
-            if show_routine_detail:
-                self.detail_label.configure(text="在微信中打开「绿泡泡短剧」；若已打开，请关闭后重开一次", fg=COLORS["muted"])
+        self.update_status_line()
+        if not status.get("connected") and show_routine_detail and not self._bridge_down:
+            fg = "#ffd166" if self._restart_needed else COLORS["muted"]
+            self.detail_label.configure(text=self._waiting_detail(), fg=fg)
 
     def on_close(self):
         if self._closing:
@@ -1018,13 +1188,40 @@ def find_drama_window():
         return None
     try:
         import win32gui
+    except Exception:
+        return None
+    try:
+        import win32process
+        import psutil
+    except Exception:
+        win32process = None
+        psutil = None
+    try:
         found = []
 
         def cb(hwnd, _):
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd)
-                if "绿泡泡短剧" in title:
-                    found.append(win32gui.GetWindowRect(hwnd))
+            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+                return
+            title = win32gui.GetWindowText(hwnd)
+            if "绿泡泡短剧" not in title or "倍速" in title:
+                return
+            if win32process is not None and psutil is not None:
+                try:
+                    _tid, pid = win32process.GetWindowThreadProcessId(hwnd)
+                    if psutil.Process(pid).name().lower() != "wechatappex.exe":
+                        return
+                except Exception:
+                    return
+            else:
+                try:
+                    if not win32gui.GetClassName(hwnd).startswith("Chrome_WidgetWin"):
+                        return
+                except Exception:
+                    return
+            rect = win32gui.GetWindowRect(hwnd)
+            left, top, right, bottom = rect
+            if right > left and bottom > top and left > -10000 and top > -10000:
+                found.append(rect)
 
         win32gui.EnumWindows(cb, None)
         return found[0] if found else None
