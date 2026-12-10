@@ -87,7 +87,7 @@ def needs_elevation_for_wechat():
     for p in psutil.process_iter(["pid", "name", "exe"]):
         try:
             name = (p.info.get("name") or "").lower()
-            if name not in ("weixin.exe", "wechatappex.exe"):
+            if name not in ("weixin.exe", "wechat.exe", "wechatappex.exe"):
                 continue
             exe = (p.info.get("exe") or "").lower()
             if "wxwork" in exe:
@@ -256,6 +256,8 @@ class Injector(threading.Thread):
         self.failed = {}    # pid -> (attempts, retry_at)
         self.frida = None
         self.psutil = None
+        self._closed_hits = 0
+        self._attach_block_until = 0.0
 
     def emit(self, kind, text):
         self.events.put((kind, text))
@@ -274,7 +276,8 @@ class Injector(threading.Thread):
         self.emit("inject", "注入器已启动")
         while not self.stop_event.is_set():
             try:
-                main_pids = self.find_main_pids()
+                # 新版微信进程名是 Weixin.exe，经典版是 WeChat.exe。
+                main_pids = self.find_main_pids(("weixin.exe", "wechat.exe"))
                 main_set = set(main_pids)
                 for pid in list(self.failed.keys()):
                     if pid not in main_set:
@@ -283,6 +286,9 @@ class Injector(threading.Thread):
                     if pid not in main_set or not self.alive(pid):
                         self.detach(pid)
                 now = time.time()
+                if now < self._attach_block_until:
+                    self.stop_event.wait(0.5)
+                    continue
                 for pid in main_pids:
                     if self.stop_event.is_set():
                         break
@@ -305,8 +311,9 @@ class Injector(threading.Thread):
         except Exception:
             return False
 
-    def find_main_pids(self):
-        """Return WeChatAppEx main process pids whose parent is Weixin.exe."""
+    def find_main_pids(self, parents=("weixin.exe",)):
+        """Return WeChatAppEx main process pids launched by the given host processes."""
+        wanted = set(parents)
         procs = []
         names = {}
         for p in self.psutil.process_iter(["pid", "name", "ppid", "exe"]):
@@ -321,7 +328,7 @@ class Injector(threading.Thread):
                 continue
             parent_name = (names.get(info.get("ppid")) or "").lower()
             exe = (info.get("exe") or "").lower()
-            if parent_name != "weixin.exe":
+            if parent_name not in wanted:
                 continue
             if "wxwork" in exe:
                 continue
@@ -447,6 +454,10 @@ class Injector(threading.Thread):
             )
             attempts = self.failed.get(pid, (0, 0.0))[0] + 1
             delay = 15.0 if is_perm_err else min(30.0, (2.0, 5.0, 15.0, 30.0)[min(attempts - 1, 3)])
+            if "connection is closed" in err_lower:
+                self._closed_hits += 1
+                delay = 20.0 if self._closed_hits < 3 else 180.0
+                self._attach_block_until = time.time() + delay
             self.failed[pid] = (attempts, time.time() + delay)
             if is_perm_err and not is_admin():
                 self.emit("inject_perm", "微信以管理员权限运行，请关闭后右键「以管理员身份运行」启动.bat")

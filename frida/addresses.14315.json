@@ -1,0 +1,6 @@
+{
+  "Version": 14315,
+  "LoadStartHookOffset": "0x10004c0",
+  "ClassicDevtoolsOffset": "0x16eccf0",
+  "ClassicDebugFlagOffset": 41
+}

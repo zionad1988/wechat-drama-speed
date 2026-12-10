@@ -135,10 +135,16 @@ const containingStringRanges = (module, value, required = true) =>
 
 const buildStringTargets = (module) => ({
     loadFile: containingStringRanges(module, "applet_index_container.cc"),
-    loadName: containingStringRanges(
-        module,
-        "AppletIndexContainer::OnLoadStart(bool",
-    ),
+    loadName: (() => {
+        const withSignature = containingStringRanges(
+            module,
+            "AppletIndexContainer::OnLoadStart(bool",
+            false,
+        );
+        return withSignature.length > 0
+            ? withSignature
+            : containingStringRanges(module, "AppletIndexContainer::OnLoadStart");
+    })(),
     filterName: exactStringRanges(module, "SendToClientFilter"),
     filterFile: containingStringRanges(
         module,

@@ -198,6 +198,35 @@ const handleOnLoadStart = (a1, config) => {
     return true;
 };
 
+const patchClassicDevtools = (base, config) => {
+    // WMPF 14315 already targets ws://localhost:9421. OnLoadStart only calls the
+    // devtools starter when its bool argument is 1, and that starter returns
+    // immediately unless the object flag at +0x29 is 1. Force both. Do not rewrite
+    // the scene struct; that path crashes this version.
+    const flagOffset = config.ClassicDebugFlagOffset || 0x29;
+    Interceptor.attach(base.add(config.LoadStartHookOffset), {
+        onEnter(args) {
+            const enabled = args[1].and(0xff).toInt32() === 1;
+            send(`[hook] classic OnLoadStart this=${args[0]} flag=${enabled ? 1 : 0}`);
+            if (!enabled) {
+                args[1] = args[1].and(ptr("0xffffffffffffff00")).or(1);
+            }
+        },
+    });
+    Interceptor.attach(base.add(config.ClassicDevtoolsOffset), {
+        onEnter(args) {
+            try {
+                if (!args[0].isNull()) {
+                    args[0].add(flagOffset).writeU8(1);
+                    send("[hook] classic devtools enabled");
+                }
+            } catch (e) {
+                send(`[hook] classic debug flag error: ${e}`);
+            }
+        },
+    });
+};
+
 const patchOnLoadStart = (base, config) => {
     // xref: AppletIndexContainer::OnLoadStart
     Interceptor.attach(base.add(config.LoadStartHookOffset), {
@@ -250,7 +279,11 @@ const main = () => {
             return;
         }
         try {
-            patchOnLoadStart(mainModule.base, config);
+            if (config.ClassicDevtoolsOffset) {
+                patchClassicDevtools(mainModule.base, config);
+            } else {
+                patchOnLoadStart(mainModule.base, config);
+            }
             // The CDP filter patch crashes on WMPF 26514; Runtime.evaluate works without it.
             send({ type: "hook-ready" });
         } catch (e) {
