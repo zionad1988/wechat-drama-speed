@@ -8,23 +8,30 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 9;
+const BRIDGE_VERSION = 11;
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
 const DEFAULT_RATE = 1.0;
 const DEFAULT_LOOP = true;
 const DEFAULT_MUTE = true;
-const POPCORN_LIMIT = Number.isFinite(Number(process.env.GB_POPCORN_LIMIT)) && Number(process.env.GB_POPCORN_LIMIT) > 0
-  ? Math.floor(Number(process.env.GB_POPCORN_LIMIT))
-  : 38000;
+const DEFAULT_POPCORN_LIMIT = 38000;
 const RESET_CONFIRM_TICKS = 2;
+
+function clampPopcornLimit(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const v = Math.floor(n);
+  if (v < 1 || v > 100000000) return null;
+  return v;
+}
 
 let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
   ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
   : DEFAULT_RATE;
 let desiredLoop = parseBoolFlag(process.env.GB_INIT_LOOP) ?? DEFAULT_LOOP;
 let desiredMute = parseBoolFlag(process.env.GB_INIT_MUTE) ?? DEFAULT_MUTE;
+let popcornLimit = clampPopcornLimit(process.env.GB_INIT_POPCORN_LIMIT ?? process.env.GB_POPCORN_LIMIT) ?? DEFAULT_POPCORN_LIMIT;
 let outerSeq = 0;
 let cdpIdSeq = 100000;
 let connSeq = 0;
@@ -250,18 +257,47 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     var RT = ${rt};
     var NATIVE_MIN = 0.0625;
     var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = {
-      rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0, timer: null, vids: new WeakMap()
+      rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0,
+      hiddenAt: 0, onVisChange: null, timer: null, vids: new WeakMap()
     });
     S.rate = R;
     S.loop = L;
     S.mute = M;
     S.forcePause = FP;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 8) {
+    if (S.ver !== 9) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
+      if (S.onVisChange && typeof document !== 'undefined') {
+        try { document.removeEventListener('visibilitychange', S.onVisChange); } catch (e) {}
+      }
+      S.onVisChange = null;
       S.lastResumeToken = 0;
-      S.ver = 8;
+      S.ver = 9;
+    }
+    if (!S.onVisChange && typeof document !== 'undefined') {
+      S.hiddenAt = document.hidden ? Date.now() : 0;
+      S.onVisChange = function () {
+        if (document.hidden) {
+          S.hiddenAt = Date.now();
+          var list = document.querySelectorAll('video');
+          var active = findActiveVideo(list);
+          if (active) {
+            var ast = S.vids.get(active);
+            if (ast && !S.forcePause && !ast.slowActive && !active.ended) {
+              if (!active.paused) {
+                ast.bgAutoResumes = 0;
+              } else if (ast.lastPauseAt && (S.hiddenAt - ast.lastPauseAt) <= 300) {
+                ast.bgAutoResumes = 0;
+                scheduleBgResume(active, ast);
+              }
+            }
+          }
+        } else {
+          S.hiddenAt = 0;
+        }
+      };
+      document.addEventListener('visibilitychange', S.onVisChange);
     }
     function getWxVideo(v) {
       try {
@@ -277,6 +313,41 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
         try { wxv.pause(); } catch (e) {}
       }
       try { if (!v.paused) v.pause(); } catch (e) {}
+    }
+    function patchBackgroundPlay(v) {
+      var wxv = getWxVideo(v);
+      if (!wxv || wxv.__gbBgPatched) return;
+      wxv.__gbBgPatched = true;
+      try { wxv.autoPauseIfOpenNative = false; } catch (e) {}
+      try { wxv.__onAppHide = function () {}; } catch (e) {}
+      if (wxv._onAppHide && typeof wx !== 'undefined' && typeof wx.offAppEnterBackground === 'function') {
+        try { wx.offAppEnterBackground(wxv._onAppHide); } catch (e) {}
+      }
+    }
+    function tryPlayElement(v) {
+      var wxv = getWxVideo(v);
+      if (wxv && typeof wxv.play === 'function') {
+        try { wxv.play(); return; } catch (e) {}
+      }
+      try {
+        var p = v.play();
+        if (p && p.catch) p.catch(function(){});
+      } catch (e) {}
+    }
+    function scheduleBgResume(v, st) {
+      if (!v || !st || S.forcePause || st.slowActive || v.ended) return;
+      var active = findActiveVideo(document.querySelectorAll('video'));
+      if (active && active !== v) return;
+      if ((st.bgAutoResumes || 0) >= 4) return;
+      st.bgAutoResumes = (st.bgAutoResumes || 0) + 1;
+      if (st.bgResumeTimer) return;
+      tryPlayElement(v);
+      st.bgResumeTimer = setTimeout(function () {
+        st.bgResumeTimer = null;
+        if (!S.forcePause && !st.slowActive && !v.ended && v.paused) {
+          tryPlayElement(v);
+        }
+      }, 150);
     }
     function stopSlow(v, st) {
       var wasActive = !!st.slowActive;
@@ -400,8 +471,13 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
           try {
             v.loop = true;
             v.currentTime = 0;
-            var p = v.play();
-            if (p && p.catch) p.catch(function(){});
+            if (typeof document !== 'undefined' && document.hidden) {
+              st.bgAutoResumes = 0;
+              scheduleBgResume(v, st);
+            } else {
+              var p = v.play();
+              if (p && p.catch) p.catch(function(){});
+            }
           } catch (e) {}
         };
         v.addEventListener('ended', st.onEndedCapture, true);
@@ -442,10 +518,30 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
         st.onPauseGuard = function () {
           if (S.forcePause) {
             if (st.slowActive) st.wasPlaying = false;
+            if (st.bgResumeTimer) {
+              clearTimeout(st.bgResumeTimer);
+              st.bgResumeTimer = null;
+            }
             pauseVideoElement(v);
           }
         };
         v.addEventListener('play', st.onPauseGuard);
+      }
+      if (!st.onBgPauseGuard) {
+        st.onBgPauseGuard = function () {
+          if (st.slowActive || st.ignorePause > 0) return;
+          st.lastPauseAt = Date.now();
+          if (S.forcePause || v.ended) return;
+          if (typeof document !== 'undefined' && document.hidden && S.hiddenAt) {
+            scheduleBgResume(v, st);
+          }
+        };
+        st.onBgPlayReset = function () {
+          st.lastPauseAt = 0;
+          if (typeof document === 'undefined' || !document.hidden) st.bgAutoResumes = 0;
+        };
+        v.addEventListener('pause', st.onBgPauseGuard);
+        v.addEventListener('play', st.onBgPlayReset);
       }
     }
     function clearRamp(st) {
@@ -497,12 +593,15 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
           timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
           onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
-          onMuteGuard: null, muteManaged: false, onPauseGuard: null, rampTimer: null,
+          onMuteGuard: null, muteManaged: false, onPauseGuard: null,
+          onBgPauseGuard: null, onBgPlayReset: null, lastPauseAt: 0,
+          bgAutoResumes: 0, bgResumeTimer: null, rampTimer: null,
           rampTarget: null, lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
         };
         S.vids.set(v, st);
       }
       st.target = target;
+      patchBackgroundPlay(v);
       applyLoop(v, st, loopOn);
       applyMute(v, st, muteOn);
       applyPauseGuard(v, st);
@@ -514,6 +613,10 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
         if (st.slowActive || st.timer) stopSlow(v, st);
         if (pauseOn) {
           clearRamp(st);
+          if (st.bgResumeTimer) {
+            clearTimeout(st.bgResumeTimer);
+            st.bgResumeTimer = null;
+          }
           st.lastPlayWall = 0;
           setNativeRate(v, target >= 6.0 && v.readyState < 2 ? 1.0 : target);
           pauseVideoElement(v);
@@ -592,14 +695,12 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
         return;
       }
       try { if (v.ended) v.currentTime = 0; } catch (e) {}
-      var wxv = getWxVideo(v);
-      if (wxv && typeof wxv.play === 'function') {
-        try { wxv.play(); return; } catch (e) {}
+      if (st && typeof document !== 'undefined' && document.hidden) {
+        st.bgAutoResumes = 0;
+        scheduleBgResume(v, st);
+        return;
       }
-      try {
-        var p = v.play();
-        if (p && p.catch) p.catch(function(){});
-      } catch (e) {}
+      tryPlayElement(v);
     }
     function parseDigits(text) {
       var s = String(text || '').replace(/\\s+/g, '');
@@ -767,7 +868,7 @@ function assignTargetSlot(conn) {
   return slot;
 }
 
-function updatePopcornState(conn, bestPopcorn, needFullScan, limit = POPCORN_LIMIT, confirmTicks = RESET_CONFIRM_TICKS) {
+function updatePopcornState(conn, bestPopcorn, needFullScan, limit = popcornLimit, confirmTicks = RESET_CONFIRM_TICKS) {
   let actionNeeded = false;
   if (bestPopcorn !== null) {
     conn.popcornScore = bestPopcorn.score;
@@ -1007,7 +1108,7 @@ function statusPayload() {
     rate: desiredRate,
     loop: desiredLoop,
     mute: desiredMute,
-    popcornLimit: POPCORN_LIMIT,
+    popcornLimit,
     miniapps: windows.length,
     videos,
     windows,
@@ -1069,13 +1170,13 @@ const CONTROL_HTML = `<!doctype html>
 <div class="grid" id="grid"></div>
 <div class="row"><button onclick="adjust(-0.25)">－ 0.25</button><button onclick="setRate(1)">重置 1.0x</button><button onclick="adjust(0.25)">＋ 0.25</button></div>
 <div class="foot">快捷键：Ctrl+Alt+↑ 加速 / Ctrl+Alt+↓ 减速（每次 0.1）/ Ctrl+Alt+0 重置<br>支持 0.01x ~ 10x。低于 0.0625x 时使用逐帧慢放（无音频）。插件会持续保持倍速。</div>
-<div class="foot" id="popcorn">窗口积分进度　暂无短剧窗口</div>
+<div class="foot" id="popcorn">积分进度（38000分）　暂无短剧窗口</div>
 </div><script>
 const rates=[0.01,0.0625,0.1,0.25,0.5,0.75,1,1.25,1.5,2,2.5,3,5,8,10];
 const grid=document.getElementById('grid');
 rates.forEach(r=>{const b=document.createElement('button');b.textContent=r+'x';b.dataset.rate=r;b.onclick=()=>setRate(r);grid.appendChild(b)});
 function fmtRate(r){return String(Number(r).toFixed(4)).replace(/0+$/,'').replace(/\.$/,'')}
-function fmtPopcorn(s){const ws=s.windows||[];if(!ws.length)return '窗口积分进度　暂无短剧窗口';const lim=s.popcornLimit||38000;return '窗口积分进度　'+ws.map((w,i)=>{const label=w.userNickname||('窗口'+(i+1));const img=w.userAvatarUrl?('<img src="'+w.userAvatarUrl.replace(/"/g,'&quot;')+'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">'):'';const val=w.popcorn==null?'待播放':(w.popcorn+'/'+lim+(w.pausedByLimit?' (已暂停)':''));return img+label.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'：'+val}).join('　')}
+function fmtPopcorn(s){const lim=s.popcornLimit||38000;const prefix='积分进度（'+lim+'分）';const ws=s.windows||[];if(!ws.length)return prefix+'　暂无短剧窗口';return prefix+'　'+ws.map((w,i)=>{const label=w.userNickname||('窗口'+(i+1));const img=w.userAvatarUrl?('<img src="'+w.userAvatarUrl.replace(/"/g,'&quot;')+'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">'):'';let val='待播放';if(w.popcorn!=null){const pct=((w.popcorn/lim)*100).toFixed(2);const st=w.pausedByLimit?'已暂停':((w.playing||0)>0?'播放中':'已暂停');val=w.popcorn+' / '+pct+'%（'+st+'）'}return img+label.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'：'+val}).join('　')}
 async function call(path,body){const opt=body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);return r.json()}
 async function refresh(){try{const s=await call('/api/status');document.getElementById('status').innerHTML=s.connected?('已连接：<b>'+s.miniapps+'</b> 个短剧窗口　视频：<b>'+s.videos+'</b> 个　当前倍速：<b>'+fmtRate(s.rate)+'x</b>'):'等待短剧窗口… 请在微信中打开「绿泡泡短剧」';document.getElementById('popcorn').innerHTML=fmtPopcorn(s);document.querySelectorAll('#grid button').forEach(b=>b.classList.toggle('active',Number(b.dataset.rate)===s.rate))}catch(e){document.getElementById('status').textContent='后台服务未启动'}}
 async function setRate(r){await call('/api/speed',{rate:r});refresh()}
@@ -1106,7 +1207,23 @@ const httpServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/api/popcorn') {
-      sendJson(res, 200, { ok: true, popcornLimit: POPCORN_LIMIT, windows: windowSnapshots() });
+      sendJson(res, 200, { ok: true, popcornLimit, windows: windowSnapshots() });
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/popcorn_limit') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const nextLimit = clampPopcornLimit(url.searchParams.get('limit') ?? body.limit);
+      if (nextLimit === null) { sendJson(res, 400, { ok: false, error: 'invalid limit' }); return; }
+      popcornLimit = nextLimit;
+      for (const conn of miniapps) {
+        if (isTarget(conn) && conn.pausedByLimit && conn.popcornScore !== null && conn.popcornScore < popcornLimit) {
+          conn.belowLimitStreak = Math.max(conn.belowLimitStreak, RESET_CONFIRM_TICKS - 1);
+        }
+      }
+      await tick(true);
+      sendJson(res, 200, statusPayload());
       return;
     }
 
@@ -1181,8 +1298,9 @@ if (require.main === module) {
 
 module.exports = {
   BRIDGE_VERSION,
-  POPCORN_LIMIT,
+  DEFAULT_POPCORN_LIMIT,
   RESET_CONFIRM_TICKS,
+  clampPopcornLimit,
   MiniappConnection,
   agentExpression,
   assignTargetSlot,

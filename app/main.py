@@ -29,12 +29,13 @@ PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 9
+BRIDGE_VERSION = 11
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
 DEFAULT_MUTE = True
 DEFAULT_POPCORN_LIMIT = 38000
+POPCORN_LIMIT_MIN, POPCORN_LIMIT_MAX = 1, 100000000
 AVATAR_SIZE = 16
 FINE_STEP = 0.01
 HOTKEY_STEP = 0.1
@@ -308,6 +309,16 @@ def clamp_rate(value, fallback=DEFAULT_RATE):
     return round(max(RATE_MIN, min(RATE_MAX, n)), 4)
 
 
+def clamp_popcorn_limit(value, fallback=DEFAULT_POPCORN_LIMIT):
+    try:
+        n = float(value)
+    except Exception:
+        return fallback
+    if n != n or n in (float("inf"), float("-inf")):
+        return fallback
+    return max(POPCORN_LIMIT_MIN, min(POPCORN_LIMIT_MAX, int(n)))
+
+
 def api(path, method="GET", payload=None, timeout=4.5):
     data = None
     headers = {}
@@ -370,7 +381,7 @@ class BridgeServer:
                 pass
             self.log_handle = None
 
-    def start(self, init_rate=None, init_loop=None, init_mute=None):
+    def start(self, init_rate=None, init_loop=None, init_mute=None, init_popcorn_limit=None):
         info = self.health_info()
         if info is not None:
             if isinstance(info, dict) and info.get("version") == BRIDGE_VERSION:
@@ -403,6 +414,8 @@ class BridgeServer:
             env["GB_INIT_LOOP"] = "1" if init_loop else "0"
         if init_mute is not None:
             env["GB_INIT_MUTE"] = "1" if init_mute else "0"
+        if init_popcorn_limit is not None:
+            env["GB_INIT_POPCORN_LIMIT"] = str(init_popcorn_limit)
         try:
             self.proc = subprocess.Popen(
                 [node, os.path.join(ROOT, "server", "bridge.cjs")],
@@ -765,15 +778,20 @@ class App:
         self.rate = clamp_rate(self.cfg.get("rate", DEFAULT_RATE), DEFAULT_RATE)
         self.loop = bool(self.cfg.get("loop", DEFAULT_LOOP))
         self.mute = bool(self.cfg.get("mute", DEFAULT_MUTE))
+        self.popcorn_limit = clamp_popcorn_limit(
+            self.cfg.get("popcorn_limit", DEFAULT_POPCORN_LIMIT), DEFAULT_POPCORN_LIMIT
+        )
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.status_busy = False
         self._rate_gen = 0
         self._loop_gen = 0
         self._mute_gen = 0
+        self._popcorn_limit_gen = 0
         self._initial_rate_pending = False
         self._initial_loop_pending = False
         self._initial_mute_pending = False
+        self._initial_popcorn_limit_pending = False
         self._closing = False
         self._notice_until = 0.0
         self._notice_sticky = False
@@ -781,6 +799,8 @@ class App:
         self._bridge_down = False
         self._window_open = False
         self._window_checked = False
+        self._fg_windows = 0
+        self._bg_windows = 0
         self._window_since = None
         self._ready_at = None
         self._open_when_ready = None
@@ -788,17 +808,19 @@ class App:
         self.last_status = {
             "connected": False, "miniapps": 0, "videos": 0,
             "rate": self.rate, "loop": self.loop, "mute": self.mute,
-            "popcornLimit": DEFAULT_POPCORN_LIMIT, "windows": [],
+            "popcornLimit": self.popcorn_limit, "windows": [],
         }
         self.rate_buttons = {}
         self._drag_offset = None
         self._drag_start_pos = None
+        self._limit_drag_start_pos = None
         self.profiles_data = load_profiles()
         self.manual_profiles = {}
         self._avatar_fetching = {}
         self._tk_avatars = {}
         self._slot_meta = {}
         self._profile_dialog = None
+        self._limit_dialog = None
 
         self.bridge = BridgeServer()
         self.injector = Injector(self.events, self.stop_event)
@@ -806,15 +828,22 @@ class App:
         self.build_ui()
         self.restore_position()
 
-        if not self.bridge.start(init_rate=self.rate, init_loop=self.loop, init_mute=self.mute):
+        if not self.bridge.start(
+            init_rate=self.rate,
+            init_loop=self.loop,
+            init_mute=self.mute,
+            init_popcorn_limit=self.popcorn_limit,
+        ):
             messagebox.showerror("绿泡泡短剧倍速", "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。")
         else:
             self._initial_rate_pending = True
             self._initial_loop_pending = True
             self._initial_mute_pending = True
+            self._initial_popcorn_limit_pending = True
             self.apply_saved_rate()
             self.apply_saved_loop()
             self.apply_saved_mute()
+            self.apply_saved_popcorn_limit()
             self.injector.start()
 
         self.hotkeys = HotkeyThread(self.on_hotkey, self.on_hotkey_status)
@@ -832,14 +861,12 @@ class App:
         r.configure(bg=COLORS["bg"])
         r.resizable(False, False)
         r.protocol("WM_DELETE_WINDOW", self.on_close)
-        r.attributes("-topmost", True)
         try:
             r.attributes("-alpha", 0.97)
         except Exception:
             pass
-        width, height = 700, 268
-        self._win_height = height
-        r.geometry("%dx%d" % (width, height))
+        self._win_width = 700
+        self._win_height = None
 
         header = tk.Frame(r, bg=COLORS["bg"], height=30)
         header.pack(fill="x", padx=10, pady=(8, 0))
@@ -918,7 +945,7 @@ class App:
             presets.grid_columnconfigure(col, weight=1)
 
         footer = tk.Frame(r, bg=COLORS["bg"])
-        footer.pack(fill="x", padx=12, pady=(9, 0))
+        footer.pack(fill="x", padx=12, pady=(6, 0))
         self.detail_label = tk.Label(footer, text="", bg=COLORS["bg"], fg=COLORS["muted"],
                                      font=("Microsoft YaHei UI", 8), anchor="w")
         self.detail_label.pack(side="left")
@@ -927,19 +954,24 @@ class App:
         self.hotkey_label.pack(side="right")
 
         popcorn_bar = tk.Frame(r, bg=COLORS["bg"])
-        popcorn_bar.pack(fill="x", padx=12, pady=(6, 8))
+        popcorn_bar.pack(fill="x", padx=12, pady=(4, 4))
         self.popcorn_prefix_label = tk.Label(
-            popcorn_bar, text="窗口积分进度", bg=COLORS["bg"], fg=COLORS["muted"],
+            popcorn_bar, text="积分进度（%d分）" % self.popcorn_limit,
+            bg=COLORS["bg"], fg=COLORS["muted"], cursor="hand2",
             font=("Microsoft YaHei UI", 8),
         )
         self.popcorn_prefix_label.pack(side="left", anchor="nw")
+        self.popcorn_prefix_label.bind("<Button-1>", self._on_limit_press)
+        self.popcorn_prefix_label.bind("<B1-Motion>", self.on_drag)
+        self.popcorn_prefix_label.bind("<ButtonRelease-1>", self._on_limit_release)
+        self.popcorn_prefix_label.bind("<Button-3>", lambda e: self._open_popcorn_limit_dialog())
         self.popcorn_slots_frame = tk.Frame(popcorn_bar, bg=COLORS["bg"])
         self.popcorn_slots_frame.pack(side="left", padx=(8, 0), fill="x", expand=True)
         self.popcorn_slot_labels = []
         self._ensure_popcorn_label_count(1)
 
         for widget in (r, header, title, hint, self.script_label, self.window_label, self.restart_label,
-                       footer, popcorn_bar, self.popcorn_prefix_label, self.popcorn_slots_frame):
+                       footer, popcorn_bar, self.popcorn_slots_frame):
             widget.bind("<Button-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.on_drag)
 
@@ -1059,7 +1091,7 @@ class App:
 
     # ---- actions ----
     def _current_gens(self):
-        return self._rate_gen, self._loop_gen, self._mute_gen
+        return self._rate_gen, self._loop_gen, self._mute_gen, self._popcorn_limit_gen
 
     def _update_toggle_button(self, button, label, active):
         if active:
@@ -1131,6 +1163,36 @@ class App:
     def apply_saved_rate(self):
         self.set_rate(self.rate, save=False, clear_initial=True, force_entry=True)
 
+    def apply_saved_popcorn_limit(self):
+        self.set_popcorn_limit(self.popcorn_limit, save=False, clear_initial=True)
+
+    def set_popcorn_limit(self, value, save=True, clear_initial=False):
+        value = clamp_popcorn_limit(value, self.popcorn_limit)
+        self._popcorn_limit_gen += 1
+        gens = self._current_gens()
+        self.popcorn_limit = value
+        if isinstance(self.last_status, dict):
+            self.last_status["popcornLimit"] = value
+        self.update_popcorn_bar()
+        if save:
+            self.cfg["popcorn_limit"] = value
+            save_config(self.cfg)
+        threading.Thread(
+            target=self._set_popcorn_limit_bg,
+            args=(value, gens, clear_initial),
+            daemon=True,
+        ).start()
+
+    def _set_popcorn_limit_bg(self, value, gens, clear_initial=False):
+        try:
+            result = api("/api/popcorn_limit", "POST", {"limit": value})
+            self.events.put(("status", (*gens, result)))
+        except Exception as e:
+            log("set popcorn_limit failed:", e)
+        finally:
+            if clear_initial:
+                self.events.put(("initial_popcorn_limit_done", None))
+
     def set_rate(self, value, save=True, clear_initial=False, force_entry=True):
         value = clamp_rate(value, self.rate)
         self._rate_gen += 1
@@ -1192,6 +1254,8 @@ class App:
                     self._initial_loop_pending = False
                 elif kind == "initial_mute_done":
                     self._initial_mute_pending = False
+                elif kind == "initial_popcorn_limit_done":
+                    self._initial_popcorn_limit_pending = False
                 elif kind == "hotkey":
                     self.adjust(data)
                 elif kind == "hotkey_status":
@@ -1199,8 +1263,8 @@ class App:
                         text=("Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置" if data else "快捷键注册失败（可能被其他软件占用）"))
                 elif kind == "status" and data:
                     self._bridge_down = False
-                    r_gen, l_gen, m_gen, status = data
-                    self.apply_status(r_gen, l_gen, m_gen, status)
+                    r_gen, l_gen, m_gen, p_gen, status = data
+                    self.apply_status(r_gen, l_gen, m_gen, p_gen, status)
                 elif kind == "avatar_ready" and data:
                     url, nickname, png_path = data
                     self._avatar_fetching.pop(url, None)
@@ -1258,7 +1322,9 @@ class App:
             self.root.after(100, self.poll_events)
 
     def poll_drama_window(self):
-        open_now = find_drama_window() is not None
+        fg_rects, bg_count = inspect_drama_windows()
+        fg_count = len(fg_rects)
+        open_now = (fg_count + bg_count) > 0
         now = time.monotonic()
         if open_now:
             if self._window_since is None:
@@ -1267,6 +1333,8 @@ class App:
             self._window_since = None
             if self._open_when_ready:
                 self._open_when_ready = False
+        self._fg_windows = fg_count
+        self._bg_windows = bg_count
         self._window_open = open_now
         self._window_checked = True
         if self.script_state == "ready" and self._open_when_ready is None:
@@ -1333,13 +1401,13 @@ class App:
             restart_text, restart_fg = "重启短剧：检测中", COLORS["muted"]
             self._restart_needed = False
         elif self._window_open:
-            window_text = "短剧窗口：已打开"
+            window_text = format_drama_window_status(self._fg_windows, self._bg_windows)
             restart_text, restart_fg, self._restart_needed = self._restart_decision()
             window_fg = COLORS["green"] if self.last_status.get("connected") else (
                 "#ff8a80" if self._restart_needed else "#ffd166"
             )
         else:
-            window_text, window_fg = "短剧窗口：未打开", COLORS["muted"]
+            window_text, window_fg = format_drama_window_status(0, 0), COLORS["muted"]
             if self.script_state == "error":
                 restart_text, restart_fg = "重启短剧：先恢复脚本", "#ff8a80"
             elif self.last_status.get("connected"):
@@ -1355,7 +1423,7 @@ class App:
         caption, color = self._waiting_caption()
         self.state_label.configure(text=caption, fg=color)
 
-    def apply_status(self, r_gen, l_gen, m_gen, status):
+    def apply_status(self, r_gen, l_gen, m_gen, p_gen, status):
         self.last_status = status
         server_rate = clamp_rate(status.get("rate", self.rate), self.rate)
         if r_gen == self._rate_gen and not self._initial_rate_pending and abs(server_rate - self.rate) > 0.001:
@@ -1371,6 +1439,10 @@ class App:
             if m_gen == self._mute_gen and not self._initial_mute_pending and server_mute != self.mute:
                 self.mute = server_mute
                 self.update_mute_button()
+        if "popcornLimit" in status:
+            server_limit = clamp_popcorn_limit(status.get("popcornLimit", self.popcorn_limit), self.popcorn_limit)
+            if p_gen == self._popcorn_limit_gen and not self._initial_popcorn_limit_pending and server_limit != self.popcorn_limit:
+                self.popcorn_limit = server_limit
         show_routine_detail = (not self._notice_sticky) and (time.monotonic() >= self._notice_until)
         if status.get("connected"):
             videos = int(status.get("videos", 0))
@@ -1497,6 +1569,18 @@ class App:
             log("load tk avatar failed:", avatar_path, e)
             return None
 
+    def _on_limit_press(self, event):
+        self._limit_drag_start_pos = (event.x_root, event.y_root)
+        self.start_drag(event)
+
+    def _on_limit_release(self, event):
+        start = self._limit_drag_start_pos
+        self._limit_drag_start_pos = None
+        if not start:
+            return
+        if abs(event.x_root - start[0]) <= 4 and abs(event.y_root - start[1]) <= 4:
+            self._open_popcorn_limit_dialog()
+
     def _on_slot_press(self, event):
         self._drag_start_pos = (event.x_root, event.y_root)
         self.start_drag(event)
@@ -1509,12 +1593,18 @@ class App:
         if abs(event.x_root - start[0]) <= 4 and abs(event.y_root - start[1]) <= 4:
             self._open_window_profile_dialog(idx)
 
-    def _set_window_height(self, height):
-        if getattr(self, "_win_height", None) == height:
-            return
-        self._win_height = height
+    def _fit_window_height(self):
         try:
-            self.root.geometry("700x%d" % height)
+            self.root.update_idletasks()
+            req_h = max(1, int(self.root.winfo_reqheight()))
+        except Exception:
+            return
+        if getattr(self, "_win_height", None) == req_h:
+            return
+        self._win_height = req_h
+        width = getattr(self, "_win_width", 700)
+        try:
+            self.root.geometry("%dx%d" % (width, req_h))
         except Exception:
             pass
 
@@ -1533,9 +1623,12 @@ class App:
             lbl.bind("<ButtonRelease-1>", lambda e, i=idx: self._on_slot_release(e, i))
             lbl.bind("<Button-3>", lambda e, i=idx: self._open_window_profile_dialog(i))
             self.popcorn_slot_labels.append(lbl)
+        last_row = max(0, (count - 1) // 2)
         for idx, lbl in enumerate(self.popcorn_slot_labels):
             if idx < count:
-                lbl.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 12), pady=(0, 2))
+                row = idx // 2
+                pad_y = (0, 2) if row < last_row else (0, 0)
+                lbl.grid(row=row, column=idx % 2, sticky="w", padx=(0, 12), pady=pad_y)
             else:
                 lbl.grid_forget()
 
@@ -1559,7 +1652,12 @@ class App:
             return
         st = status if isinstance(status, dict) else self.last_status
         windows = st.get("windows") if isinstance(st.get("windows"), list) else []
-        limit = int(st.get("popcornLimit") or DEFAULT_POPCORN_LIMIT)
+        limit = clamp_popcorn_limit(
+            st.get("popcornLimit", self.popcorn_limit) if isinstance(st, dict) else self.popcorn_limit,
+            self.popcorn_limit,
+        )
+        if hasattr(self, "popcorn_prefix_label"):
+            self.popcorn_prefix_label.configure(text="积分进度（%d分）" % limit)
         self._slot_meta = {}
         if self._bridge_down or not windows:
             self._ensure_popcorn_label_count(1)
@@ -1567,7 +1665,7 @@ class App:
             lbl = self.popcorn_slot_labels[0]
             lbl.configure(image="", compound="none", text=msg, fg=COLORS["muted"], cursor="")
             lbl._img_ref = None
-            self._set_window_height(268)
+            self._fit_window_height()
             return
         self._ensure_popcorn_label_count(len(windows))
         for idx, w in enumerate(windows):
@@ -1585,12 +1683,18 @@ class App:
                 fg = COLORS["muted"]
             else:
                 score = int(w["popcorn"])
+                pct = (score / float(limit)) * 100.0
+                playing = int(w.get("playing") or 0)
                 if w.get("pausedByLimit"):
-                    text = "%s：%d/%d (已暂停)" % (short_name, score, limit)
+                    state_txt = "已暂停"
                     fg = "#ffd166"
-                else:
-                    text = "%s：%d/%d" % (short_name, score, limit)
+                elif playing > 0:
+                    state_txt = "播放中"
                     fg = COLORS["green"]
+                else:
+                    state_txt = "已暂停"
+                    fg = COLORS["muted"]
+                text = "%s：%d / %.2f%%（%s）" % (short_name, score, pct, state_txt)
             photo = self._get_tk_avatar(avatar_path)
             if photo is not None:
                 lbl.configure(image=photo, compound="left", text=" " + text, fg=fg, cursor="hand2")
@@ -1598,8 +1702,75 @@ class App:
             else:
                 lbl.configure(image="", compound="none", text=text, fg=fg, cursor="hand2")
                 lbl._img_ref = None
-        rows = (len(windows) + 2) // 3
-        self._set_window_height(268 + max(0, rows - 1) * 20)
+        self._fit_window_height()
+
+    def _close_limit_dialog(self):
+        dlg = getattr(self, "_limit_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._limit_dialog = None
+
+    def _open_popcorn_limit_dialog(self):
+        self._close_limit_dialog()
+        self._close_profile_dialog()
+
+        dlg = tk.Toplevel(self.root)
+        self._limit_dialog = dlg
+        dlg.title("修改目标积分")
+        dlg.configure(bg=COLORS["bg"])
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.protocol("WM_DELETE_WINDOW", self._close_limit_dialog)
+
+        width, height = 280, 118
+        try:
+            x = self.root.winfo_x() + 18
+            y = max(20, self.root.winfo_y() + 40)
+            dlg.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        except Exception:
+            dlg.geometry("%dx%d" % (width, height))
+
+        tk.Label(dlg, text="目标爆米花积分（达到后自动暂停）：", bg=COLORS["bg"], fg=COLORS["text"],
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", padx=12, pady=(10, 4))
+
+        limit_var = tk.StringVar(value=str(self.popcorn_limit))
+        entry = tk.Entry(dlg, textvariable=limit_var, bg=COLORS["panel"], fg=COLORS["green"],
+                         insertbackground=COLORS["green"], relief="flat", bd=4,
+                         font=("Consolas", 12, "bold"))
+        entry.pack(fill="x", padx=12)
+        entry.focus_set()
+        entry.select_range(0, "end")
+
+        def apply_limit(event=None):
+            raw = limit_var.get().strip()
+            try:
+                val = int(float(raw))
+                if val < POPCORN_LIMIT_MIN or val > POPCORN_LIMIT_MAX:
+                    raise ValueError("out of range")
+            except Exception:
+                limit_var.set(str(self.popcorn_limit))
+                entry.select_range(0, "end")
+                return "break"
+            self._close_limit_dialog()
+            self.set_popcorn_limit(val, save=True)
+            return "break"
+
+        def reset_default():
+            self._close_limit_dialog()
+            self.set_popcorn_limit(DEFAULT_POPCORN_LIMIT, save=True)
+
+        btn_row = tk.Frame(dlg, bg=COLORS["bg"])
+        btn_row.pack(fill="x", padx=12, pady=(10, 10))
+        self.make_button(btn_row, "确定", apply_limit, width=7).pack(side="left")
+        self.make_button(btn_row, "默认 %d" % DEFAULT_POPCORN_LIMIT, reset_default, width=10).pack(side="left", padx=(6, 0))
+        self.make_button(btn_row, "取消", self._close_limit_dialog, width=6).pack(side="right")
+
+        entry.bind("<Return>", apply_limit)
+        entry.bind("<KP_Enter>", apply_limit)
+        dlg.bind("<Escape>", lambda e: self._close_limit_dialog())
 
     def _close_profile_dialog(self):
         dlg = getattr(self, "_profile_dialog", None)
@@ -1615,6 +1786,7 @@ class App:
         if not meta:
             return
         wid, num, current_name, current_avatar = meta
+        self._close_limit_dialog()
         self._close_profile_dialog()
 
         dlg = tk.Toplevel(self.root)
@@ -1622,7 +1794,6 @@ class App:
         dlg.title("设置窗口%d备注" % num)
         dlg.configure(bg=COLORS["bg"])
         dlg.resizable(False, False)
-        dlg.attributes("-topmost", True)
         dlg.transient(self.root)
         dlg.protocol("WM_DELETE_WINDOW", self._close_profile_dialog)
 
@@ -1723,6 +1894,7 @@ class App:
         if self._closing:
             return
         self._closing = True
+        self._close_limit_dialog()
         self._close_profile_dialog()
         self.save_position()
         self.stop_event.set()
@@ -1739,13 +1911,25 @@ class App:
         self.root.destroy()
 
 
-def find_drama_window():
+def format_drama_window_status(fg_count, bg_count):
+    fg = max(0, int(fg_count or 0))
+    bg = max(0, int(bg_count or 0))
+    if fg > 0 and bg > 0:
+        return "短剧窗口：前台%d个，后台%d个" % (fg, bg)
+    if fg > 0:
+        return "短剧窗口：前台%d个" % fg
+    if bg > 0:
+        return "短剧窗口：后台%d个" % bg
+    return "短剧窗口：未打开"
+
+
+def inspect_drama_windows():
     if os.name != "nt":
-        return None
+        return [], 0
     try:
         import win32gui
     except Exception:
-        return None
+        return [], 0
     try:
         import win32process
         import psutil
@@ -1753,10 +1937,12 @@ def find_drama_window():
         win32process = None
         psutil = None
     try:
-        found = []
+        fg_rects = []
+        bg_count = 0
 
         def cb(hwnd, _):
-            if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            nonlocal bg_count
+            if not win32gui.IsWindowVisible(hwnd):
                 return
             title = win32gui.GetWindowText(hwnd)
             if "绿泡泡短剧" not in title or "倍速" in title:
@@ -1774,15 +1960,23 @@ def find_drama_window():
                         return
                 except Exception:
                     return
+            if win32gui.IsIconic(hwnd):
+                bg_count += 1
+                return
             rect = win32gui.GetWindowRect(hwnd)
             left, top, right, bottom = rect
             if right > left and bottom > top and left > -10000 and top > -10000:
-                found.append(rect)
+                fg_rects.append(rect)
 
         win32gui.EnumWindows(cb, None)
-        return found[0] if found else None
+        return fg_rects, bg_count
     except Exception:
-        return None
+        return [], 0
+
+
+def find_drama_window():
+    fg_rects, _bg_count = inspect_drama_windows()
+    return fg_rects[0] if fg_rects else None
 
 
 _instance_mutex = None
