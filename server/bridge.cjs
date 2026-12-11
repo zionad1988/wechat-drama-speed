@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 11;
+const BRIDGE_VERSION = 12;
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
@@ -1176,7 +1176,7 @@ const rates=[0.01,0.0625,0.1,0.25,0.5,0.75,1,1.25,1.5,2,2.5,3,5,8,10];
 const grid=document.getElementById('grid');
 rates.forEach(r=>{const b=document.createElement('button');b.textContent=r+'x';b.dataset.rate=r;b.onclick=()=>setRate(r);grid.appendChild(b)});
 function fmtRate(r){return String(Number(r).toFixed(4)).replace(/0+$/,'').replace(/\.$/,'')}
-function fmtPopcorn(s){const lim=s.popcornLimit||38000;const prefix='积分进度（'+lim+'分）';const ws=s.windows||[];if(!ws.length)return prefix+'　暂无短剧窗口';return prefix+'　'+ws.map((w,i)=>{const label=w.userNickname||('窗口'+(i+1));const img=w.userAvatarUrl?('<img src="'+w.userAvatarUrl.replace(/"/g,'&quot;')+'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">'):'';let val='待播放';if(w.popcorn!=null){const pct=((w.popcorn/lim)*100).toFixed(2);const st=w.pausedByLimit?'已暂停':((w.playing||0)>0?'播放中':'已暂停');val=w.popcorn+' / '+pct+'%（'+st+'）'}return img+label.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'：'+val}).join('　')}
+function fmtPopcorn(s){const lim=s.popcornLimit||38000;const prefix='积分进度（'+lim+'分）';const ws=s.windows||[];if(!ws.length)return prefix+'　暂无短剧窗口';return prefix+'　'+ws.map((w,i)=>{const label=w.userNickname||('窗口'+(i+1));const img=w.userAvatarUrl?('<img src="'+w.userAvatarUrl.replace(/"/g,'&quot;')+'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">'):'';let val=(w.videos||0)>0?'非“微信支付提现笔笔省”渠道':'待播放';if(w.popcorn!=null){const pct=((w.popcorn/lim)*100).toFixed(2);const st=w.pausedByLimit?'已暂停':((w.playing||0)>0?'播放中':'已暂停');val=w.popcorn+' / '+pct+'%（'+st+'）'}return img+label.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'：'+val}).join('　')}
 async function call(path,body){const opt=body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);return r.json()}
 async function refresh(){try{const s=await call('/api/status');document.getElementById('status').innerHTML=s.connected?('已连接：<b>'+s.miniapps+'</b> 个短剧窗口　视频：<b>'+s.videos+'</b> 个　当前倍速：<b>'+fmtRate(s.rate)+'x</b>'):'等待短剧窗口… 请在微信中打开「绿泡泡短剧」';document.getElementById('popcorn').innerHTML=fmtPopcorn(s);document.querySelectorAll('#grid button').forEach(b=>b.classList.toggle('active',Number(b.dataset.rate)===s.rate))}catch(e){document.getElementById('status').textContent='后台服务未启动'}}
 async function setRate(r){await call('/api/speed',{rate:r});refresh()}

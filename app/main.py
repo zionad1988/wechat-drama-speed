@@ -29,7 +29,7 @@ PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 11
+BRIDGE_VERSION = 12
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
@@ -1679,8 +1679,12 @@ class App:
             self._slot_meta[idx] = (wid, num, display_name, avatar_path)
             short_name = display_name if len(display_name) <= 10 else (display_name[:9] + "…")
             if w.get("popcorn") is None:
-                text = "%s：待播放" % short_name
-                fg = COLORS["muted"]
+                if int(w.get("videos") or 0) > 0:
+                    text = '%s：非“微信支付提现笔笔省”渠道' % short_name
+                    fg = "#ffd166"
+                else:
+                    text = "%s：待播放" % short_name
+                    fg = COLORS["muted"]
             else:
                 score = int(w["popcorn"])
                 pct = (score / float(limit)) * 100.0
