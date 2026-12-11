@@ -34,9 +34,9 @@ PC 微信小程序「绿泡泡短剧」的播放倍速与辅助控制工具（�
 
 ## 环境要求
 
-- Windows 10/11 x64（支持新版 `Weixin.exe` 与经典版 `WeChat.exe`）
-- Python 3.10+（当前环境为 Python 3.14）
-- Node.js 20+
+- Windows 10/11（支持新版 `Weixin.exe` 与经典版 `WeChat.exe`；兼容普通安装、虚拟环境 `.venv`、`py` 启动器及 `nvm`/`fnm`/`volta`/`scoop` 等多版本环境）
+- Python 3.8+（建议 3.10+，当前机器已验证 3.12 / 3.14）
+- Node.js 12+（当前机器已验证 v22 / v24）
 - Python 依赖：`frida`、`psutil`、`pywin32`
 - Node 依赖：项目已自带 `node_modules`（`ws`、`protobufjs`）
 

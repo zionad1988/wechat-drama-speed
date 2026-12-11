@@ -27,6 +27,7 @@ ASSETS_DIR = os.path.join(ROOT, "assets")
 AVATARS_DIR = os.path.join(DATA_DIR, "avatars")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
+BRAND_STAMP_PATH = os.path.join(DATA_DIR, "brand.json")
 APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
@@ -357,10 +358,14 @@ def _user32():
         u = ctypes.WinDLL("user32", use_last_error=True)
         u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         u.GetAncestor.restype = wintypes.HWND
-        u.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-        u.GetWindowLongPtrW.restype = ctypes.c_void_p
-        u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
-        u.SetWindowLongPtrW.restype = ctypes.c_void_p
+        get_ptr = getattr(u, "GetWindowLongPtrW", None) or u.GetWindowLongW
+        set_ptr = getattr(u, "SetWindowLongPtrW", None) or u.SetWindowLongW
+        get_ptr.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_ptr.restype = ctypes.c_void_p
+        set_ptr.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        set_ptr.restype = ctypes.c_void_p
+        u._get_wnd_long_ptr = get_ptr
+        u._set_wnd_long_ptr = set_ptr
         u.CallWindowProcW.argtypes = [
             ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
         ]
@@ -654,11 +659,7 @@ def _spawn_medium_via_explorer(command):
         if shell is None:
             log("spawn tray host: explorer shell missing")
             return False
-        exe = sys.executable
-        if exe.lower().endswith("python.exe"):
-            pyw = exe[:-len("python.exe")] + "pythonw.exe"
-            if os.path.exists(pyw):
-                exe = pyw
+        exe = _pythonw_for_exe(sys.executable)
         script = os.path.abspath(__file__)
         shell.ShellExecute(exe, '"%s" %s' % (script, command), ROOT, "open", 0)
         log("spawn tray host via explorer")
@@ -708,11 +709,7 @@ def _spawn_medium_via_token(command):
         if not adv.DuplicateTokenEx(token, 0x02000000, None, 2, 1, ctypes.byref(dup)):
             log("spawn tray host: duplicate token failed err=", ctypes.get_last_error())
             return 0
-        exe = sys.executable
-        if exe.lower().endswith("python.exe"):
-            pyw = exe[:-len("python.exe")] + "pythonw.exe"
-            if os.path.exists(pyw):
-                exe = pyw
+        exe = _pythonw_for_exe(sys.executable)
         script = os.path.abspath(__file__)
         cmdline = '"%s" "%s" %s' % (exe, script, command)
         buf = ctypes.create_unicode_buffer(cmdline)
@@ -924,10 +921,15 @@ def _tray_host_main():
         tip = APP_NAME
         try:
             if not state["announced"]:
-                win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
-                    int(state["hwnd"]), 1, flags | 0x10, WM_TRAY, hicon, tip,
-                    "已最小化到托盘，单击图标可恢复", 0, tip, 0x11,
-                ))
+                try:
+                    win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
+                        int(state["hwnd"]), 1, flags | 0x10, WM_TRAY, hicon, tip,
+                        "已最小化到托盘，单击图标可恢复", 0, tip, 0x11,
+                    ))
+                except Exception:
+                    win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
+                        int(state["hwnd"]), 1, flags, WM_TRAY, hicon, tip,
+                    ))
                 state["announced"] = True
             else:
                 win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
@@ -976,9 +978,14 @@ def _tray_host_main():
     show_msg = user32.RegisterWindowMessageW(_TRAY_MSG_SHOW)
     hide_msg = user32.RegisterWindowMessageW(_TRAY_MSG_HIDE)
     exit_msg = user32.RegisterWindowMessageW(_TRAY_MSG_EXIT)
+    taskbar_msg = user32.RegisterWindowMessageW("TaskbarCreated")
 
     def wndproc(hwnd, msg, wparam, lparam):
         try:
+            if taskbar_msg and msg == taskbar_msg and state["added"]:
+                state["added"] = False
+                add_icon()
+                return 0
             if msg == show_msg:
                 add_icon()
                 return 0
@@ -1074,11 +1081,100 @@ def api(path, method="GET", payload=None, timeout=4.5):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _pythonw_for_exe(exe):
+    if not exe:
+        return exe
+    base = os.path.basename(exe).lower()
+    if base.startswith("pythonw"):
+        return exe
+    if base.startswith("python") and base.endswith(".exe"):
+        candidate = os.path.join(os.path.dirname(exe), "pythonw" + base[len("python"):])
+        if os.path.exists(candidate):
+            return candidate
+        fallback = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(fallback):
+            return fallback
+    return exe
+
+
+def _node_major_version(node_exe):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    try:
+        out = subprocess.check_output(
+            [node_exe, "-v"],
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            timeout=3,
+        ).decode("utf-8", errors="replace").strip()
+        m = re.match(r"v?(\d+)", out)
+        return int(m.group(1)) if m else 0
+    except Exception:
+        return 0
+
+
+def _candidate_node_paths():
+    candidates = []
+    seen = set()
+
+    def add(path):
+        if not path:
+            return
+        norm = os.path.normcase(os.path.abspath(path))
+        if norm not in seen and os.path.isfile(path):
+            seen.add(norm)
+            candidates.append(path)
+
+    add(shutil.which("node"))
+    env = os.environ
+    for base in (
+        env.get("ProgramFiles"),
+        env.get("ProgramFiles(x86)"),
+        os.path.join(env.get("LOCALAPPDATA", ""), "Programs") if env.get("LOCALAPPDATA") else None,
+        os.path.join(env.get("LOCALAPPDATA", ""), "hermes") if env.get("LOCALAPPDATA") else None,
+    ):
+        if base:
+            add(os.path.join(base, "nodejs", "node.exe"))
+            add(os.path.join(base, "node", "node.exe"))
+    for key in ("NVM_SYMLINK", "NODE_HOME"):
+        if env.get(key):
+            add(os.path.join(env[key], "node.exe"))
+    if env.get("ProgramData"):
+        add(os.path.join(env["ProgramData"], "chocolatey", "bin", "node.exe"))
+    if env.get("USERPROFILE"):
+        up = env["USERPROFILE"]
+        add(os.path.join(up, ".volta", "bin", "node.exe"))
+        add(os.path.join(up, "scoop", "apps", "nodejs", "current", "node.exe"))
+        add(os.path.join(up, "scoop", "apps", "nodejs-lts", "current", "node.exe"))
+    nvm_home = env.get("NVM_HOME") or (os.path.join(env["APPDATA"], "nvm") if env.get("APPDATA") else "")
+    if nvm_home and os.path.isdir(nvm_home):
+        try:
+            for name in sorted(os.listdir(nvm_home), reverse=True):
+                add(os.path.join(nvm_home, name, "node.exe"))
+        except Exception:
+            pass
+    fnm_dirs = []
+    if env.get("LOCALAPPDATA"):
+        fnm_dirs.append((os.path.join(env["LOCALAPPDATA"], "fnm_multishells"), ("node.exe",)))
+    if env.get("FNM_DIR"):
+        fnm_dirs.append((os.path.join(env["FNM_DIR"], "node-versions"), ("installation", "node.exe")))
+    if env.get("APPDATA"):
+        fnm_dirs.append((os.path.join(env["APPDATA"], "fnm", "node-versions"), ("installation", "node.exe")))
+    for root_dir, tail in fnm_dirs:
+        if os.path.isdir(root_dir):
+            try:
+                for name in sorted(os.listdir(root_dir), reverse=True):
+                    add(os.path.join(root_dir, name, *tail))
+            except Exception:
+                pass
+    return candidates
+
+
 class BridgeServer:
     def __init__(self):
         self.proc = None
         self.external = False
         self.log_handle = None
+        self.start_error = ""
 
     def health_info(self, timeout=0.5):
         try:
@@ -1126,6 +1222,7 @@ class BridgeServer:
             self.log_handle = None
 
     def start(self, init_rate=None, init_loop=None, init_mute=None, init_popcorn_limit=None):
+        self.start_error = ""
         info = self.health_info()
         if info is not None:
             if isinstance(info, dict) and info.get("version") == BRIDGE_VERSION:
@@ -1136,14 +1233,25 @@ class BridgeServer:
                 self.external = True
                 log("outdated bridge running and could not replace, reuse it")
                 return True
-        node = shutil.which("node")
+        candidates = _candidate_node_paths()
+        node = None
+        too_old = None
+        for cand in candidates:
+            major = _node_major_version(cand)
+            if major >= 12:
+                node = cand
+                break
+            if major > 0 and too_old is None:
+                too_old = (cand, major)
+        if not node and candidates and too_old is None:
+            node = candidates[0]
         if not node:
-            for p in (r"C:\Program Files\nodejs\node.exe", r"C:\Program Files (x86)\nodejs\node.exe"):
-                if os.path.exists(p):
-                    node = p
-                    break
-        if not node:
-            log("node.exe not found")
+            if too_old:
+                log("node.exe version too old:", too_old[0], "v%s" % too_old[1])
+                self.start_error = "检测到 Node.js v%d 版本过低，请安装 Node.js 12 或更高版本" % too_old[1]
+            else:
+                log("node.exe not found")
+                self.start_error = "未找到 Node.js，请安装 Node.js 12+ 后重启"
             return False
         bridge_log = os.path.join(LOG_DIR, "bridge.log")
         _rotate_log_if_large(bridge_log)
@@ -2080,13 +2188,14 @@ class App:
                         pass
                     elif not data:
                         self._bridge_down = True
+                        err_hint = self.bridge.start_error or "请确认已安装 Node.js（12+），并查看 logs/bridge.log"
                         self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
-                        self.detail_label.configure(text="请确认已安装 Node.js，并查看 logs/bridge.log", fg=COLORS["muted"])
+                        self.detail_label.configure(text=err_hint, fg=COLORS["muted"])
                         self.update_status_line()
                         if not self._closing:
                             messagebox.showerror(
                                 APP_NAME,
-                                "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。",
+                                "后台服务启动失败。\n%s" % err_hint,
                             )
                     else:
                         self._bridge_down = False
@@ -2779,13 +2888,13 @@ class App:
             self._hwnd = self._toplevel_hwnd()
             self._wm_show_app = int(user32.RegisterWindowMessageW(_WM_SHOW_APP_NAME) or 0)
             self._wndproc_ref = _WNDPROC(self._wndproc)
-            old = user32.GetWindowLongPtrW(self._hwnd, GWLP_WNDPROC)
+            old = user32._get_wnd_long_ptr(self._hwnd, GWLP_WNDPROC)
             if not old:
                 log("window proc missing hwnd=", self._hwnd)
                 self._hwnd = None
                 return
             self._old_wndproc = old
-            user32.SetWindowLongPtrW(
+            user32._set_wnd_long_ptr(
                 self._hwnd, GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p),
             )
             _allow_lower_privilege_messages(self._hwnd)
@@ -2804,7 +2913,7 @@ class App:
         if not old or not hwnd:
             return
         try:
-            _user32().SetWindowLongPtrW(int(hwnd), GWLP_WNDPROC, old)
+            _user32()._set_wnd_long_ptr(int(hwnd), GWLP_WNDPROC, old)
         except Exception as e:
             log("uninstall window hooks failed:", e)
 
@@ -3233,26 +3342,96 @@ def _branded_exe_path(_pythonw_path=None):
     return os.path.join(ROOT, APP_NAME + ".exe")
 
 
+def _load_brand_stamp():
+    try:
+        with open(BRAND_STAMP_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_brand_stamp(data):
+    tmp = BRAND_STAMP_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, BRAND_STAMP_PATH)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _verify_branded_exe(dest):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    expected_base = os.path.normcase(os.path.realpath(getattr(sys, "base_prefix", sys.prefix)))
+    probe = (
+        "import os, sys, tkinter; "
+        "actual = os.path.normcase(os.path.realpath(getattr(sys, 'base_prefix', sys.prefix))); "
+        "raise SystemExit(0 if actual == %r else 2)" % expected_base
+    )
+    try:
+        res = subprocess.run(
+            [dest, "-c", probe],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            timeout=6,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def _prepare_branded_exe(pythonw_path):
     """Copy pythonw.exe and give it this app's name and icon for Task Manager."""
-    import win32api
-    src = pythonw_path
-    if src.lower().endswith("python.exe"):
-        sibling = os.path.join(os.path.dirname(src), "pythonw.exe")
-        if os.path.exists(sibling):
-            src = sibling
+    if not os.path.exists(ICO_PATH):
+        return None
+    src = os.path.realpath(_pythonw_for_exe(pythonw_path))
+    if not os.path.exists(src) or "windowsapps" in src.lower():
+        return None
     dest = _branded_exe_path(src)
-    ico_mtime = os.path.getmtime(ICO_PATH) if os.path.exists(ICO_PATH) else 0
+    ico_mtime = os.path.getmtime(ICO_PATH)
     src_mtime = os.path.getmtime(src)
-    if os.path.exists(dest) and os.path.getmtime(dest) >= max(src_mtime, ico_mtime):
-        return dest
+    src_size = os.path.getsize(src)
+    py_ver = sys.version.split()[0]
+    stamp_meta = {
+        "src": os.path.normcase(src),
+        "src_mtime": src_mtime,
+        "src_size": src_size,
+        "ico_mtime": ico_mtime,
+        "py_version": py_ver,
+    }
+    prev = _load_brand_stamp()
+    if all(prev.get(k) == v for k, v in stamp_meta.items()):
+        if prev.get("verified") is True and os.path.exists(dest):
+            return dest
+        if prev.get("verified") is False:
+            return None
+    if not prev and os.path.exists(dest) and os.path.getmtime(dest) >= max(src_mtime, ico_mtime):
+        if _verify_branded_exe(dest):
+            _save_brand_stamp({**stamp_meta, "verified": True})
+            return dest
+
+    import win32api
     tmp = dest + ".new"
     shutil.copy2(src, tmp)
     try:
         hsrc = win32api.LoadLibraryEx(src, 0, 0x2)
         try:
             old_icons = list(win32api.EnumResourceNames(hsrc, 3))
-            version = win32api.LoadResource(hsrc, 16, 1, 1033)
+            old_groups = list(win32api.EnumResourceNames(hsrc, 14))
+            ver_names = list(win32api.EnumResourceNames(hsrc, 16))
+            ver_id = ver_names[0] if ver_names else 1
+            ver_langs = list(win32api.EnumResourceLanguages(hsrc, 16, ver_id)) or [1033]
+            ver_lang = ver_langs[0]
+            grp_lang = (list(win32api.EnumResourceLanguages(hsrc, 14, old_groups[0])) if old_groups else [1033])[0]
+            ico_lang = (list(win32api.EnumResourceLanguages(hsrc, 3, old_icons[0])) if old_icons else [1033])[0]
+            version = win32api.LoadResource(hsrc, 16, ver_id, ver_lang)
         finally:
             win32api.FreeLibrary(hsrc)
         tree, _end = _parse_version_block(version, 0)
@@ -3267,15 +3446,38 @@ def _prepare_branded_exe(pythonw_path):
         handle = win32api.BeginUpdateResource(tmp, 0)
         try:
             for name in old_icons:
-                win32api.UpdateResource(handle, 3, name, None, 1033)
-            win32api.UpdateResource(handle, 14, 1, None, 1033)
+                win32api.UpdateResource(handle, 3, name, None, ico_lang)
+            for name in old_groups:
+                win32api.UpdateResource(handle, 14, name, None, grp_lang)
             for index, image in enumerate(images, 1):
                 win32api.UpdateResource(handle, 3, index, image, 1033)
             win32api.UpdateResource(handle, 14, 1, group, 1033)
-            win32api.UpdateResource(handle, 16, 1, version_blob, 1033)
+            win32api.UpdateResource(handle, 16, ver_id, version_blob, ver_lang)
         finally:
             win32api.EndUpdateResource(handle, 0)
-        os.replace(tmp, dest)
+        replaced = False
+        for attempt in range(5):
+            try:
+                os.replace(tmp, dest)
+                replaced = True
+                break
+            except PermissionError:
+                if attempt < 4:
+                    time.sleep(0.15)
+                else:
+                    raise
+        if not replaced:
+            return None
+    except PermissionError as e:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        if os.path.exists(dest) and _verify_branded_exe(dest):
+            log("branded exe replace blocked, reusing verified exe:", e)
+            return dest
+        raise
     except Exception:
         if os.path.exists(tmp):
             try:
@@ -3283,6 +3485,16 @@ def _prepare_branded_exe(pythonw_path):
             except Exception:
                 pass
         raise
+    if not _verify_branded_exe(dest):
+        log("branded exe self-check failed, fallback to pythonw:", src)
+        _save_brand_stamp({**stamp_meta, "verified": False})
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+        except Exception:
+            pass
+        return None
+    _save_brand_stamp({**stamp_meta, "verified": True})
     log("branded exe ready:", dest)
     return dest
 
@@ -3290,7 +3502,14 @@ def _prepare_branded_exe(pythonw_path):
 def _relaunch_branded():
     if os.path.basename(sys.executable) == APP_NAME + ".exe":
         return False
-    if sys.executable.lower().endswith("python.exe"):
+    base = os.path.basename(sys.executable).lower()
+    if base.startswith("python") and not base.startswith("pythonw"):
+        return False
+    if sys.prefix != getattr(sys, "base_prefix", sys.prefix):
+        return False
+    if os.path.exists(os.path.join(os.path.dirname(os.path.dirname(sys.executable)), "pyvenv.cfg")):
+        return False
+    if "windowsapps" in sys.executable.lower():
         return False
     try:
         dest = _prepare_branded_exe(sys.executable)
@@ -3305,6 +3524,15 @@ def _relaunch_branded():
 
 
 def main():
+    if sys.version_info < (3, 8):
+        if os.name == "nt":
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None, "需要 Python 3.8 或更高版本。", APP_NAME, 0x10,
+                )
+            except Exception:
+                pass
+        return
     if "--tray-host" in sys.argv[1:]:
         raise SystemExit(_tray_host_main())
     if _relaunch_branded():

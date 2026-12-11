@@ -18,6 +18,13 @@ const DEFAULT_MUTE = true;
 const DEFAULT_POPCORN_LIMIT = 38000;
 const RESET_CONFIRM_TICKS = 2;
 
+function firstDefined() {
+  for (let i = 0; i < arguments.length; i++) {
+    if (arguments[i] !== null && arguments[i] !== undefined) return arguments[i];
+  }
+  return undefined;
+}
+
 function clampPopcornLimit(raw) {
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
@@ -29,9 +36,12 @@ function clampPopcornLimit(raw) {
 let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
   ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
   : DEFAULT_RATE;
-let desiredLoop = parseBoolFlag(process.env.GB_INIT_LOOP) ?? DEFAULT_LOOP;
-let desiredMute = parseBoolFlag(process.env.GB_INIT_MUTE) ?? DEFAULT_MUTE;
-let popcornLimit = clampPopcornLimit(process.env.GB_INIT_POPCORN_LIMIT ?? process.env.GB_POPCORN_LIMIT) ?? DEFAULT_POPCORN_LIMIT;
+let desiredLoop = firstDefined(parseBoolFlag(process.env.GB_INIT_LOOP), DEFAULT_LOOP);
+let desiredMute = firstDefined(parseBoolFlag(process.env.GB_INIT_MUTE), DEFAULT_MUTE);
+let popcornLimit = firstDefined(
+  clampPopcornLimit(firstDefined(process.env.GB_INIT_POPCORN_LIMIT, process.env.GB_POPCORN_LIMIT)),
+  DEFAULT_POPCORN_LIMIT,
+);
 let outerSeq = 0;
 let cdpIdSeq = 100000;
 let connSeq = 0;
@@ -1214,7 +1224,7 @@ const httpServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/popcorn_limit') {
       let body = {};
       try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const nextLimit = clampPopcornLimit(url.searchParams.get('limit') ?? body.limit);
+      const nextLimit = clampPopcornLimit(firstDefined(url.searchParams.get('limit'), body.limit));
       if (nextLimit === null) { sendJson(res, 400, { ok: false, error: 'invalid limit' }); return; }
       popcornLimit = nextLimit;
       for (const conn of miniapps) {
@@ -1235,7 +1245,7 @@ const httpServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/speed') {
       let body = {};
       try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const rate = clampRate(url.searchParams.get('rate') ?? body.rate);
+      const rate = clampRate(firstDefined(url.searchParams.get('rate'), body.rate));
       if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid rate' }); return; }
       desiredRate = rate;
       await tick(true);
@@ -1246,7 +1256,7 @@ const httpServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && path === '/api/adjust') {
       let body = {};
       try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const delta = Number(url.searchParams.get('delta') ?? body.delta ?? 0);
+      const delta = Number(firstDefined(url.searchParams.get('delta'), body.delta, 0));
       const rate = clampRate(desiredRate + delta);
       if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
       desiredRate = rate;
@@ -1259,7 +1269,7 @@ const httpServer = http.createServer(async (req, res) => {
       const key = path === '/api/loop' ? 'loop' : 'mute';
       let body = {};
       try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const parsed = parseBoolFlag(url.searchParams.get(key) ?? body[key]);
+      const parsed = parseBoolFlag(firstDefined(url.searchParams.get(key), body[key]));
       if (parsed === null) { sendJson(res, 400, { ok: false, error: `invalid ${key}` }); return; }
       if (key === 'loop') desiredLoop = parsed;
       else desiredMute = parsed;
