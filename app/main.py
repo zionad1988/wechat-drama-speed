@@ -3,6 +3,8 @@
 
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
+import io
 import json
 import os
 import queue
@@ -20,19 +22,27 @@ from tkinter import messagebox
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG_DIR = os.path.join(ROOT, "logs")
 DATA_DIR = os.path.join(ROOT, "data")
+ASSETS_DIR = os.path.join(ROOT, "assets")
+AVATARS_DIR = os.path.join(DATA_DIR, "avatars")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
+PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
+ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
+PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 7
+BRIDGE_VERSION = 9
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
 DEFAULT_MUTE = True
+DEFAULT_POPCORN_LIMIT = 38000
+AVATAR_SIZE = 16
 FINE_STEP = 0.01
 HOTKEY_STEP = 0.1
 ATTACH_GRACE = 4.5
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(AVATARS_DIR, exist_ok=True)
 
 _log_lock = threading.Lock()
 _log_file = None
@@ -83,6 +93,173 @@ def save_config(cfg):
                 os.remove(tmp_path)
         except Exception:
             pass
+
+
+def load_profiles():
+    try:
+        with open(PROFILES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("accounts"), list):
+            return data
+    except Exception:
+        pass
+    return {"accounts": []}
+
+
+def save_profiles(data):
+    tmp_path = PROFILES_PATH + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, PROFILES_PATH)
+    except Exception as e:
+        log("save_profiles error:", e)
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
+def _avatar_file_for_url(url):
+    digest = hashlib.sha1(str(url).encode("utf-8")).hexdigest()[:16]
+    return digest + ".png"
+
+
+def _convert_image_to_png_thumb(src_bytes, dest_png_path, size=AVATAR_SIZE):
+    if not src_bytes:
+        return False
+    os.makedirs(os.path.dirname(dest_png_path), exist_ok=True)
+    try:
+        from PIL import Image
+        im = Image.open(io.BytesIO(src_bytes)).convert("RGBA")
+        resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.LANCZOS)
+        im = im.resize((size, size), resample)
+        tmp_out = dest_png_path + ".tmp.png"
+        im.save(tmp_out, format="PNG")
+        os.replace(tmp_out, dest_png_path)
+        return True
+    except ImportError:
+        pass
+    except Exception as e:
+        log("PIL avatar convert error:", e)
+
+    if os.name == "nt":
+        tmp_raw = dest_png_path + ".raw"
+        tmp_out = dest_png_path + ".tmp.png"
+        token = ctypes.c_size_t(0)
+        src_img = ctypes.c_void_p()
+        dst_bmp = ctypes.c_void_p()
+        gfx = ctypes.c_void_p()
+        gp = None
+        try:
+            with open(tmp_raw, "wb") as f:
+                f.write(src_bytes)
+
+            class GdiplusStartupInput(ctypes.Structure):
+                _fields_ = [
+                    ("GdiplusVersion", ctypes.c_uint32),
+                    ("DebugEventCallback", ctypes.c_void_p),
+                    ("SuppressBackgroundThreads", ctypes.c_int32),
+                    ("SuppressExternalCodecs", ctypes.c_int32),
+                ]
+
+            class GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_uint32),
+                    ("Data2", ctypes.c_uint16),
+                    ("Data3", ctypes.c_uint16),
+                    ("Data4", ctypes.c_uint8 * 8),
+                ]
+
+            gp = ctypes.WinDLL("gdiplus")
+            gp.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(GdiplusStartupInput), ctypes.c_void_p]
+            gp.GdiplusStartup.restype = ctypes.c_int
+            gp.GdiplusShutdown.argtypes = [ctypes.c_size_t]
+            gp.GdiplusShutdown.restype = None
+            gp.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_void_p)]
+            gp.GdipLoadImageFromFile.restype = ctypes.c_int
+            gp.GdipCreateBitmapFromScan0.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            gp.GdipCreateBitmapFromScan0.restype = ctypes.c_int
+            gp.GdipGetImageGraphicsContext.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+            gp.GdipGetImageGraphicsContext.restype = ctypes.c_int
+            gp.GdipSetInterpolationMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            gp.GdipSetInterpolationMode.restype = ctypes.c_int
+            gp.GdipSetPixelOffsetMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            gp.GdipSetPixelOffsetMode.restype = ctypes.c_int
+            gp.GdipDrawImageRectI.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            gp.GdipDrawImageRectI.restype = ctypes.c_int
+            gp.GdipSaveImageToFile.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.POINTER(GUID), ctypes.c_void_p]
+            gp.GdipSaveImageToFile.restype = ctypes.c_int
+            gp.GdipDeleteGraphics.argtypes = [ctypes.c_void_p]
+            gp.GdipDeleteGraphics.restype = ctypes.c_int
+            gp.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+            gp.GdipDisposeImage.restype = ctypes.c_int
+
+            startup = GdiplusStartupInput(1, None, 0, 0)
+            if gp.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+                return False
+            if gp.GdipLoadImageFromFile(tmp_raw, ctypes.byref(src_img)) != 0 or not src_img.value:
+                return False
+            if gp.GdipCreateBitmapFromScan0(size, size, 0, 0x26200A, None, ctypes.byref(dst_bmp)) != 0 or not dst_bmp.value:
+                return False
+            if gp.GdipGetImageGraphicsContext(dst_bmp, ctypes.byref(gfx)) != 0 or not gfx.value:
+                return False
+            gp.GdipSetInterpolationMode(gfx, 7)
+            gp.GdipSetPixelOffsetMode(gfx, 4)
+            if gp.GdipDrawImageRectI(gfx, src_img, 0, 0, size, size) != 0:
+                return False
+            png_clsid = GUID(0x557CF406, 0x1A04, 0x11D3, (ctypes.c_uint8 * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E))
+            if gp.GdipSaveImageToFile(dst_bmp, tmp_out, ctypes.byref(png_clsid), None) != 0:
+                return False
+            os.replace(tmp_out, dest_png_path)
+            return True
+        except Exception as e:
+            log("gdiplus avatar convert error:", e)
+        finally:
+            if gp is not None:
+                if gfx.value:
+                    try:
+                        gp.GdipDeleteGraphics(gfx)
+                    except Exception:
+                        pass
+                if dst_bmp.value:
+                    try:
+                        gp.GdipDisposeImage(dst_bmp)
+                    except Exception:
+                        pass
+                if src_img.value:
+                    try:
+                        gp.GdipDisposeImage(src_img)
+                    except Exception:
+                        pass
+                if token.value:
+                    try:
+                        gp.GdiplusShutdown(token.value)
+                    except Exception:
+                        pass
+            for p in (tmp_raw, tmp_out):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+
+    if src_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        tmp_out = dest_png_path + ".tmp.png"
+        try:
+            with open(tmp_out, "wb") as f:
+                f.write(src_bytes)
+            os.replace(tmp_out, dest_png_path)
+            return True
+        except Exception as e:
+            log("raw png fallback error:", e)
+            try:
+                if os.path.exists(tmp_out):
+                    os.remove(tmp_out)
+            except Exception:
+                pass
+    return False
 
 
 def is_admin():
@@ -599,9 +776,17 @@ class App:
         self.last_status = {
             "connected": False, "miniapps": 0, "videos": 0,
             "rate": self.rate, "loop": self.loop, "mute": self.mute,
+            "popcornLimit": DEFAULT_POPCORN_LIMIT, "windows": [],
         }
         self.rate_buttons = {}
         self._drag_offset = None
+        self._drag_start_pos = None
+        self.profiles_data = load_profiles()
+        self.manual_profiles = {}
+        self._avatar_fetching = {}
+        self._tk_avatars = {}
+        self._slot_meta = {}
+        self._profile_dialog = None
 
         self.bridge = BridgeServer()
         self.injector = Injector(self.events, self.stop_event)
@@ -631,6 +816,7 @@ class App:
     def build_ui(self):
         r = self.root
         r.title("绿泡泡短剧倍速")
+        self._apply_window_icon(r)
         r.configure(bg=COLORS["bg"])
         r.resizable(False, False)
         r.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -639,7 +825,8 @@ class App:
             r.attributes("-alpha", 0.97)
         except Exception:
             pass
-        width, height = 700, 240
+        width, height = 700, 268
+        self._win_height = height
         r.geometry("%dx%d" % (width, height))
 
         header = tk.Frame(r, bg=COLORS["bg"], height=30)
@@ -727,13 +914,41 @@ class App:
                                      fg=COLORS["muted"], font=("Microsoft YaHei UI", 8))
         self.hotkey_label.pack(side="right")
 
-        for widget in (r, header, title, hint, self.script_label, self.window_label, self.restart_label):
+        popcorn_bar = tk.Frame(r, bg=COLORS["bg"])
+        popcorn_bar.pack(fill="x", padx=12, pady=(6, 8))
+        self.popcorn_prefix_label = tk.Label(
+            popcorn_bar, text="窗口积分进度", bg=COLORS["bg"], fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        self.popcorn_prefix_label.pack(side="left", anchor="nw")
+        self.popcorn_slots_frame = tk.Frame(popcorn_bar, bg=COLORS["bg"])
+        self.popcorn_slots_frame.pack(side="left", padx=(8, 0), fill="x", expand=True)
+        self.popcorn_slot_labels = []
+        self._ensure_popcorn_label_count(1)
+
+        for widget in (r, header, title, hint, self.script_label, self.window_label, self.restart_label,
+                       footer, popcorn_bar, self.popcorn_prefix_label, self.popcorn_slots_frame):
             widget.bind("<Button-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.on_drag)
 
         self.highlight_rate()
         self.update_loop_button()
         self.update_mute_button()
+        self.update_popcorn_bar()
+
+    def _apply_window_icon(self, root):
+        if os.name == "nt" and os.path.exists(ICO_PATH):
+            try:
+                root.iconbitmap(default=ICO_PATH)
+                return
+            except Exception as e:
+                log("iconbitmap failed:", e)
+        if os.path.exists(PNG_PATH):
+            try:
+                self._icon_image = tk.PhotoImage(file=PNG_PATH)
+                root.iconphoto(True, self._icon_image)
+            except Exception as e:
+                log("iconphoto failed:", e)
 
     def make_button(self, parent, text, command, width=5):
         return tk.Button(parent, text=text, command=command, width=width, bg=COLORS["btn"], fg=COLORS["text"],
@@ -974,11 +1189,18 @@ class App:
                     self._bridge_down = False
                     r_gen, l_gen, m_gen, status = data
                     self.apply_status(r_gen, l_gen, m_gen, status)
+                elif kind == "avatar_ready" and data:
+                    url, nickname, png_path = data
+                    self._avatar_fetching.pop(url, None)
+                    self._tk_avatars.pop(png_path, None)
+                    self._upsert_cached_profile(nickname, url, os.path.basename(png_path))
+                    self.update_popcorn_bar()
                 elif kind == "bridge_down":
                     self._bridge_down = True
                     self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
                     if time.monotonic() >= self._notice_until and not self._notice_sticky:
                         self.detail_label.configure(text="请重新启动插件", fg=COLORS["muted"])
+                    self.update_popcorn_bar({"windows": []})
                     self.update_status_line()
                 elif kind == "inject_busy":
                     self._notice_sticky = True
@@ -1159,15 +1381,337 @@ class App:
                     self.detail_label.configure(text=" · ".join(flags) + " · 切换剧集自动保持", fg=COLORS["muted"])
                 else:
                     self.detail_label.configure(text="切换剧集自动保持倍速", fg=COLORS["muted"])
+        self._sync_window_profiles(status)
+        self.update_popcorn_bar(status)
         self.update_status_line()
         if not status.get("connected") and show_routine_detail and not self._bridge_down:
             fg = "#ffd166" if self._restart_needed else COLORS["muted"]
             self.detail_label.configure(text=self._waiting_detail(), fg=fg)
 
+    def _avatar_path_for_url(self, url):
+        if not url:
+            return None
+        path = os.path.join(AVATARS_DIR, _avatar_file_for_url(url))
+        return path if os.path.exists(path) else None
+
+    def _upsert_cached_profile(self, nickname, avatar_url, avatar_file=None):
+        nick = str(nickname or "").strip()
+        url = str(avatar_url or "").strip()
+        if not nick and not url:
+            return
+        accounts = self.profiles_data.setdefault("accounts", [])
+        target = None
+        for acc in accounts:
+            if not isinstance(acc, dict):
+                continue
+            if url and acc.get("avatarUrl") == url:
+                target = acc
+                break
+            if nick and acc.get("nickname") == nick:
+                target = acc
+                break
+        changed = False
+        if target is None:
+            target = {
+                "nickname": nick,
+                "avatarUrl": url,
+                "avatarFile": avatar_file or (_avatar_file_for_url(url) if url else ""),
+                "updatedAt": int(time.time()),
+            }
+            accounts.insert(0, target)
+            changed = True
+        else:
+            if nick and target.get("nickname") != nick:
+                target["nickname"] = nick
+                changed = True
+            if url and target.get("avatarUrl") != url:
+                target["avatarUrl"] = url
+                changed = True
+            if avatar_file and target.get("avatarFile") != avatar_file:
+                target["avatarFile"] = avatar_file
+                changed = True
+            if changed:
+                target["updatedAt"] = int(time.time())
+        if changed:
+            save_profiles(self.profiles_data)
+
+    def _sync_window_profiles(self, status):
+        windows = status.get("windows") if isinstance(status.get("windows"), list) else []
+        now = time.monotonic()
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            nick = str(w.get("userNickname") or "").strip()
+            url = str(w.get("userAvatarUrl") or "").strip()
+            if not nick and not url:
+                continue
+            avatar_file = _avatar_file_for_url(url) if url else ""
+            avatar_path = os.path.join(AVATARS_DIR, avatar_file) if avatar_file else ""
+            existing = avatar_path and os.path.exists(avatar_path)
+            self._upsert_cached_profile(nick, url, avatar_file if existing else None)
+            if url and not existing:
+                retry_at = self._avatar_fetching.get(url)
+                if retry_at is None or (retry_at > 0 and now >= retry_at):
+                    self._avatar_fetching[url] = 0.0
+                    threading.Thread(target=self._fetch_avatar_bg, args=(url, nick, avatar_path), daemon=True).start()
+
+    def _fetch_avatar_bg(self, url, nickname, dest_path):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6.0) as resp:
+                raw = resp.read(2 * 1024 * 1024)
+            if _convert_image_to_png_thumb(raw, dest_path, size=AVATAR_SIZE):
+                self.events.put(("avatar_ready", (url, nickname, dest_path)))
+                return
+        except Exception as e:
+            log("fetch avatar failed:", e)
+        self._avatar_fetching[url] = time.monotonic() + 30.0
+
+    def _get_tk_avatar(self, avatar_path):
+        if not avatar_path or not os.path.exists(avatar_path):
+            return None
+        cached = self._tk_avatars.get(avatar_path)
+        if cached is not None:
+            return cached
+        try:
+            img = tk.PhotoImage(file=avatar_path)
+            w = max(1, int(img.width()))
+            if w > 24:
+                step = max(2, round(w / AVATAR_SIZE))
+                img = img.subsample(step, step)
+            self._tk_avatars[avatar_path] = img
+            return img
+        except Exception as e:
+            log("load tk avatar failed:", avatar_path, e)
+            return None
+
+    def _on_slot_press(self, event):
+        self._drag_start_pos = (event.x_root, event.y_root)
+        self.start_drag(event)
+
+    def _on_slot_release(self, event, idx):
+        start = self._drag_start_pos
+        self._drag_start_pos = None
+        if not start:
+            return
+        if abs(event.x_root - start[0]) <= 4 and abs(event.y_root - start[1]) <= 4:
+            self._open_window_profile_dialog(idx)
+
+    def _set_window_height(self, height):
+        if getattr(self, "_win_height", None) == height:
+            return
+        self._win_height = height
+        try:
+            self.root.geometry("700x%d" % height)
+        except Exception:
+            pass
+
+    def _ensure_popcorn_label_count(self, count):
+        while len(self.popcorn_slot_labels) < count:
+            idx = len(self.popcorn_slot_labels)
+            lbl = tk.Label(
+                self.popcorn_slots_frame,
+                text="",
+                bg=COLORS["bg"],
+                fg=COLORS["muted"],
+                font=("Microsoft YaHei UI", 8),
+            )
+            lbl.bind("<Button-1>", self._on_slot_press)
+            lbl.bind("<B1-Motion>", self.on_drag)
+            lbl.bind("<ButtonRelease-1>", lambda e, i=idx: self._on_slot_release(e, i))
+            lbl.bind("<Button-3>", lambda e, i=idx: self._open_window_profile_dialog(i))
+            self.popcorn_slot_labels.append(lbl)
+        for idx, lbl in enumerate(self.popcorn_slot_labels):
+            if idx < count:
+                lbl.grid(row=idx // 3, column=idx % 3, sticky="w", padx=(0, 12), pady=(0, 2))
+            else:
+                lbl.grid_forget()
+
+    def _resolve_window_identity(self, w, num):
+        wid = w.get("id") or ("slot-%d" % num)
+        manual = self.manual_profiles.get(wid)
+        if isinstance(manual, dict):
+            name = str(manual.get("nickname") or "").strip() or ("窗口%d" % num)
+            avatar_path = manual.get("avatarPath")
+            if avatar_path and not os.path.exists(avatar_path):
+                avatar_path = None
+            return wid, name, avatar_path
+        nick = str(w.get("userNickname") or "").strip()
+        url = str(w.get("userAvatarUrl") or "").strip()
+        if nick or url:
+            return wid, (nick or ("窗口%d" % num)), self._avatar_path_for_url(url)
+        return wid, ("窗口%d" % num), None
+
+    def update_popcorn_bar(self, status=None):
+        if not hasattr(self, "popcorn_slot_labels"):
+            return
+        st = status if isinstance(status, dict) else self.last_status
+        windows = st.get("windows") if isinstance(st.get("windows"), list) else []
+        limit = int(st.get("popcornLimit") or DEFAULT_POPCORN_LIMIT)
+        self._slot_meta = {}
+        if self._bridge_down or not windows:
+            self._ensure_popcorn_label_count(1)
+            msg = "未连接" if self._bridge_down else "暂无短剧窗口"
+            lbl = self.popcorn_slot_labels[0]
+            lbl.configure(image="", compound="none", text=msg, fg=COLORS["muted"], cursor="")
+            lbl._img_ref = None
+            self._set_window_height(268)
+            return
+        self._ensure_popcorn_label_count(len(windows))
+        for idx, w in enumerate(windows):
+            lbl = self.popcorn_slot_labels[idx]
+            num = idx + 1
+            if not isinstance(w, dict):
+                lbl.configure(image="", compound="none", text="窗口%d：待播放" % num, fg=COLORS["muted"], cursor="")
+                lbl._img_ref = None
+                continue
+            wid, display_name, avatar_path = self._resolve_window_identity(w, num)
+            self._slot_meta[idx] = (wid, num, display_name, avatar_path)
+            short_name = display_name if len(display_name) <= 10 else (display_name[:9] + "…")
+            if w.get("popcorn") is None:
+                text = "%s：待播放" % short_name
+                fg = COLORS["muted"]
+            else:
+                score = int(w["popcorn"])
+                if w.get("pausedByLimit"):
+                    text = "%s：%d/%d (已暂停)" % (short_name, score, limit)
+                    fg = "#ffd166"
+                else:
+                    text = "%s：%d/%d" % (short_name, score, limit)
+                    fg = COLORS["green"]
+            photo = self._get_tk_avatar(avatar_path)
+            if photo is not None:
+                lbl.configure(image=photo, compound="left", text=" " + text, fg=fg, cursor="hand2")
+                lbl._img_ref = photo
+            else:
+                lbl.configure(image="", compound="none", text=text, fg=fg, cursor="hand2")
+                lbl._img_ref = None
+        rows = (len(windows) + 2) // 3
+        self._set_window_height(268 + max(0, rows - 1) * 20)
+
+    def _close_profile_dialog(self):
+        dlg = getattr(self, "_profile_dialog", None)
+        if dlg is not None:
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            self._profile_dialog = None
+
+    def _open_window_profile_dialog(self, idx):
+        meta = self._slot_meta.get(idx)
+        if not meta:
+            return
+        wid, num, current_name, current_avatar = meta
+        self._close_profile_dialog()
+
+        dlg = tk.Toplevel(self.root)
+        self._profile_dialog = dlg
+        dlg.title("设置窗口%d备注" % num)
+        dlg.configure(bg=COLORS["bg"])
+        dlg.resizable(False, False)
+        dlg.attributes("-topmost", True)
+        dlg.transient(self.root)
+        dlg.protocol("WM_DELETE_WINDOW", self._close_profile_dialog)
+
+        accounts = [
+            a for a in (self.profiles_data.get("accounts") or [])
+            if isinstance(a, dict) and (a.get("nickname") or a.get("avatarFile"))
+        ]
+        width = 300
+        height = 115 + (min(4, len(accounts)) * 28 + 24 if accounts else 0)
+        try:
+            x = self.root.winfo_x() + 18
+            y = max(20, self.root.winfo_y() + 40)
+            dlg.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        except Exception:
+            dlg.geometry("%dx%d" % (width, height))
+
+        tk.Label(dlg, text="窗口%d显示名称（可留空恢复默认）：" % num, bg=COLORS["bg"], fg=COLORS["text"],
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", padx=12, pady=(10, 4))
+
+        default_val = "" if current_name == ("窗口%d" % num) else current_name
+        name_var = tk.StringVar(value=default_val)
+        entry = tk.Entry(dlg, textvariable=name_var, bg=COLORS["panel"], fg=COLORS["text"],
+                         insertbackground=COLORS["green"], relief="flat", bd=4,
+                         font=("Microsoft YaHei UI", 10))
+        entry.pack(fill="x", padx=12)
+        entry.focus_set()
+        entry.select_range(0, "end")
+
+        def apply_custom(event=None):
+            val = name_var.get().strip()
+            if not val:
+                self.manual_profiles.pop(wid, None)
+            else:
+                matched_avatar = current_avatar
+                for acc in accounts:
+                    if acc.get("nickname") == val and acc.get("avatarFile"):
+                        cand = os.path.join(AVATARS_DIR, acc["avatarFile"])
+                        if os.path.exists(cand):
+                            matched_avatar = cand
+                            break
+                self.manual_profiles[wid] = {"nickname": val, "avatarPath": matched_avatar}
+            self._close_profile_dialog()
+            self.update_popcorn_bar()
+            return "break"
+
+        def reset_default():
+            self.manual_profiles.pop(wid, None)
+            self._close_profile_dialog()
+            self.update_popcorn_bar()
+
+        if accounts:
+            tk.Label(dlg, text="已缓存账号（点击直接绑定）：", bg=COLORS["bg"], fg=COLORS["muted"],
+                     font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", padx=12, pady=(8, 2))
+            for acc in accounts[:4]:
+                acc_nick = str(acc.get("nickname") or "未命名").strip()
+                acc_file = acc.get("avatarFile")
+                acc_path = os.path.join(AVATARS_DIR, acc_file) if acc_file else None
+                acc_photo = self._get_tk_avatar(acc_path)
+
+                def bind_acc(n=acc_nick, p=acc_path):
+                    self.manual_profiles[wid] = {"nickname": n, "avatarPath": p}
+                    self._close_profile_dialog()
+                    self.update_popcorn_bar()
+
+                btn_kw = {
+                    "text": (" " + acc_nick) if acc_photo else acc_nick,
+                    "command": bind_acc,
+                    "anchor": "w",
+                    "bg": COLORS["panel"],
+                    "fg": COLORS["text"],
+                    "activebackground": COLORS["active"],
+                    "activeforeground": "#ffffff",
+                    "relief": "flat",
+                    "bd": 0,
+                    "highlightthickness": 0,
+                    "cursor": "hand2",
+                    "font": ("Microsoft YaHei UI", 8),
+                    "padx": 8,
+                }
+                if acc_photo is not None:
+                    btn_kw["image"] = acc_photo
+                    btn_kw["compound"] = "left"
+                b = tk.Button(dlg, **btn_kw)
+                b._img_ref = acc_photo
+                b.pack(fill="x", padx=12, pady=1)
+
+        btn_row = tk.Frame(dlg, bg=COLORS["bg"])
+        btn_row.pack(fill="x", padx=12, pady=(10, 10))
+        self.make_button(btn_row, "确定", apply_custom, width=7).pack(side="left")
+        self.make_button(btn_row, "恢复默认", reset_default, width=8).pack(side="left", padx=(6, 0))
+        self.make_button(btn_row, "取消", self._close_profile_dialog, width=6).pack(side="right")
+
+        entry.bind("<Return>", apply_custom)
+        entry.bind("<KP_Enter>", apply_custom)
+        dlg.bind("<Escape>", lambda e: self._close_profile_dialog())
+
     def on_close(self):
         if self._closing:
             return
         self._closing = True
+        self._close_profile_dialog()
         self.save_position()
         self.stop_event.set()
         try:
@@ -1255,11 +1799,21 @@ def _ensure_single_instance():
     return True
 
 
+def _set_windows_app_id():
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GreenBubbleDramaSpeed.ControlBar")
+    except Exception:
+        pass
+
+
 def main():
     if "--check-elevation" in sys.argv[1:]:
         raise SystemExit(2 if needs_elevation_for_wechat() else 0)
     if not _ensure_single_instance():
         return
+    _set_windows_app_id()
     root = tk.Tk()
     app = App(root)
     try:

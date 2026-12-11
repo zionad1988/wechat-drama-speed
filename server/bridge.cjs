@@ -8,13 +8,17 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 7;
+const BRIDGE_VERSION = 9;
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
 const DEFAULT_RATE = 1.0;
 const DEFAULT_LOOP = true;
 const DEFAULT_MUTE = true;
+const POPCORN_LIMIT = Number.isFinite(Number(process.env.GB_POPCORN_LIMIT)) && Number(process.env.GB_POPCORN_LIMIT) > 0
+  ? Math.floor(Number(process.env.GB_POPCORN_LIMIT))
+  : 38000;
+const RESET_CONFIRM_TICKS = 2;
 
 let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
   ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
@@ -23,6 +27,7 @@ let desiredLoop = parseBoolFlag(process.env.GB_INIT_LOOP) ?? DEFAULT_LOOP;
 let desiredMute = parseBoolFlag(process.env.GB_INIT_MUTE) ?? DEFAULT_MUTE;
 let outerSeq = 0;
 let cdpIdSeq = 100000;
+let connSeq = 0;
 
 const miniapps = new Set();
 const externalCdpClients = new Set();
@@ -55,13 +60,25 @@ class MiniappConnection {
   constructor(ws) {
     this.ws = ws;
     this.id = Math.random().toString(16).slice(2, 8);
+    this.connSeq = ++connSeq;
+    this.slot = null;
     this.pending = new Map();
     this.videoCtx = new Set();
+    this.popcornCtx = new Set();
     this.knownCtx = new Set();
     this.maxContextId = 12;
     this.appid = null;
     this.appidCheckedAt = 0;
     this.videoCount = 0;
+    this.playingCount = 0;
+    this.popcornScore = null;
+    this.popcornSource = null;
+    this.popcornUpdatedAt = 0;
+    this.userNickname = null;
+    this.userAvatarUrl = null;
+    this.pausedByLimit = false;
+    this.belowLimitStreak = 0;
+    this.resumeToken = 0;
     this.lastFullScan = 0;
     this.lastSeen = Date.now();
     this.ready = false;
@@ -148,6 +165,7 @@ function onMiniappMessage(conn, data) {
       const cid = Number(msg.params.executionContextId);
       conn.knownCtx.delete(cid);
       conn.videoCtx.delete(cid);
+      conn.popcornCtx.delete(cid);
     }
     for (const client of externalCdpClients) {
       if (client.readyState === WebSocket.OPEN) client.send(payload);
@@ -160,77 +178,105 @@ function onMiniappMessage(conn, data) {
   }
 }
 
-const debugWss = new WebSocketServer({ host: '127.0.0.1', port: DEBUG_PORT });
-debugWss.on('error', (e) => {
-  log(`[debug] server error: ${e.message}`);
-  process.exit(1);
-});
-debugWss.on('connection', (ws) => {
-  const conn = new MiniappConnection(ws);
-  miniapps.add(conn);
-  log(`[miniapp:${conn.id}] connected (total=${miniapps.size})`);
-  ws.on('message', (data) => onMiniappMessage(conn, data));
-  ws.on('error', (e) => log(`[miniapp:${conn.id}] error`, e.message));
-  ws.on('close', () => {
-    miniapps.delete(conn);
-    for (const fn of conn.pending.values()) {
-      try { fn({ error: { message: 'closed' } }); } catch {}
-    }
-    conn.pending.clear();
-    log(`[miniapp:${conn.id}] disconnected (total=${miniapps.size})`);
-  });
-});
-log(`[debug] ws://127.0.0.1:${DEBUG_PORT}`);
+let debugWss = null;
+let cdpWss = null;
 
-// Optional CDP proxy for advanced users / devtools
-const cdpWss = new WebSocketServer({ host: '127.0.0.1', port: CDP_PORT });
-cdpWss.on('error', (e) => {
-  log(`[cdp] server error (disabled): ${e.message}`);
-});
-cdpWss.on('connection', (ws) => {
-  externalCdpClients.add(ws);
-  ws.on('error', (e) => log('[cdp] client error', e.message));
-  ws.on('message', (data) => {
-    const text = data.toString();
-    let encoded;
-    try {
-      encoded = encodeCdp(text);
-    } catch (e) {
-      log('[cdp] encode error', e.message);
-      return;
-    }
-    for (const conn of miniapps) {
-      if (conn.ws.readyState === WebSocket.OPEN) {
-        try {
-          conn.ws.send(encoded, { binary: true });
-        } catch (e) {
-          log(`[miniapp:${conn.id}] cdp forward error`, e.message);
+function startServers() {
+  debugWss = new WebSocketServer({ host: '127.0.0.1', port: DEBUG_PORT });
+  debugWss.on('error', (e) => {
+    log(`[debug] server error: ${e.message}`);
+    process.exit(1);
+  });
+  debugWss.on('connection', (ws) => {
+    const conn = new MiniappConnection(ws);
+    miniapps.add(conn);
+    log(`[miniapp:${conn.id}] connected (total=${miniapps.size})`);
+    ws.on('message', (data) => onMiniappMessage(conn, data));
+    ws.on('error', (e) => log(`[miniapp:${conn.id}] error`, e.message));
+    ws.on('close', () => {
+      miniapps.delete(conn);
+      for (const fn of conn.pending.values()) {
+        try { fn({ error: { message: 'closed' } }); } catch {}
+      }
+      conn.pending.clear();
+      log(`[miniapp:${conn.id}] disconnected (total=${miniapps.size})`);
+    });
+  });
+  log(`[debug] ws://127.0.0.1:${DEBUG_PORT}`);
+
+  // Optional CDP proxy for advanced users / devtools
+  cdpWss = new WebSocketServer({ host: '127.0.0.1', port: CDP_PORT });
+  cdpWss.on('error', (e) => {
+    log(`[cdp] server error (disabled): ${e.message}`);
+  });
+  cdpWss.on('connection', (ws) => {
+    externalCdpClients.add(ws);
+    ws.on('error', (e) => log('[cdp] client error', e.message));
+    ws.on('message', (data) => {
+      const text = data.toString();
+      let encoded;
+      try {
+        encoded = encodeCdp(text);
+      } catch (e) {
+        log('[cdp] encode error', e.message);
+        return;
+      }
+      for (const conn of miniapps) {
+        if (conn.ws.readyState === WebSocket.OPEN) {
+          try {
+            conn.ws.send(encoded, { binary: true });
+          } catch (e) {
+            log(`[miniapp:${conn.id}] cdp forward error`, e.message);
+          }
         }
       }
-    }
+    });
+    ws.on('close', () => externalCdpClients.delete(ws));
   });
-  ws.on('close', () => externalCdpClients.delete(ws));
-});
-log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
+  log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
+}
 
-function agentExpression(rate, loop, mute) {
+function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) {
   const r = Number(rate);
   const l = Boolean(loop);
   const m = Boolean(mute);
+  const fp = Boolean(forcePause);
+  const rt = Number(resumeToken) || 0;
   return `(function(){
     var R = ${r};
     var L = ${l};
     var M = ${m};
+    var FP = ${fp};
+    var RT = ${rt};
     var NATIVE_MIN = 0.0625;
-    var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = { rate: R, loop: L, mute: M, timer: null, vids: new WeakMap() });
+    var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = {
+      rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0, timer: null, vids: new WeakMap()
+    });
     S.rate = R;
     S.loop = L;
     S.mute = M;
+    S.forcePause = FP;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 6) {
+    if (S.ver !== 8) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
-      S.ver = 6;
+      S.lastResumeToken = 0;
+      S.ver = 8;
+    }
+    function getWxVideo(v) {
+      try {
+        var wxv = v && v.closest ? v.closest('wx-video') : null;
+        return wxv && wxv.__wxElement ? wxv.__wxElement : null;
+      } catch (e) {
+        return null;
+      }
+    }
+    function pauseVideoElement(v) {
+      var wxv = getWxVideo(v);
+      if (wxv && typeof wxv.pause === 'function') {
+        try { wxv.pause(); } catch (e) {}
+      }
+      try { if (!v.paused) v.pause(); } catch (e) {}
     }
     function stopSlow(v, st) {
       var wasActive = !!st.slowActive;
@@ -247,7 +293,7 @@ function agentExpression(rate, loop, mute) {
       st.slowActive = false;
       st.finishingEnded = false;
       st.ignorePause = 0;
-      var resume = wasActive && !!st.wasPlaying && !v.ended;
+      var resume = wasActive && !!st.wasPlaying && !v.ended && !S.forcePause;
       st.wasPlaying = false;
       if (resume) { try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) {} }
     }
@@ -259,8 +305,14 @@ function agentExpression(rate, loop, mute) {
     }
     function startSlow(v, st) {
       st.slowActive = true;
-      if (st.timer) return;
-      st.wasPlaying = !v.paused && !v.ended;
+      if (st.timer) {
+        if (S.forcePause) {
+          st.wasPlaying = false;
+          pauseNative(v, st);
+        }
+        return;
+      }
+      st.wasPlaying = !S.forcePause && !v.paused && !v.ended;
       st.last = Date.now();
       st.ignorePause = 0;
       st.finishingEnded = false;
@@ -269,6 +321,11 @@ function agentExpression(rate, loop, mute) {
       v.addEventListener('seeked', st.onSeeking);
       st.onPlay = function () {
         if (st.finishingEnded) return;
+        if (S.forcePause) {
+          st.wasPlaying = false;
+          pauseNative(v, st);
+          return;
+        }
         st.wasPlaying = true;
         st.last = Date.now();
         pauseNative(v, st);
@@ -288,7 +345,7 @@ function agentExpression(rate, loop, mute) {
       };
       v.addEventListener('loadstart', st.onLoadStart);
       st.onEnded = function () {
-        if (S.loop) {
+        if (S.loop && !S.forcePause) {
           st.finishingEnded = false;
           st.wasPlaying = true;
           st.last = Date.now();
@@ -308,7 +365,7 @@ function agentExpression(rate, loop, mute) {
         var now = Date.now();
         var dt = (now - st.last) / 1000;
         st.last = now;
-        if (dt <= 0 || !st.wasPlaying || st.finishingEnded) return;
+        if (dt <= 0 || !st.wasPlaying || st.finishingEnded || S.forcePause) return;
         if (dt > 0.5) dt = 0.5;
         if (v.seeking || v.readyState < 2) return;
         var t = v.currentTime + dt * st.target;
@@ -337,7 +394,7 @@ function agentExpression(rate, loop, mute) {
     function applyLoop(v, st, loopOn) {
       if (!st.onEndedCapture) {
         st.onEndedCapture = function (ev) {
-          if (!S.loop || st.slowActive) return;
+          if (!S.loop || st.slowActive || S.forcePause) return;
           if (ev && ev.stopImmediatePropagation) ev.stopImmediatePropagation();
           if (ev && ev.stopPropagation) ev.stopPropagation();
           try {
@@ -380,6 +437,17 @@ function agentExpression(rate, loop, mute) {
         }
       } catch (e) {}
     }
+    function applyPauseGuard(v, st) {
+      if (!st.onPauseGuard) {
+        st.onPauseGuard = function () {
+          if (S.forcePause) {
+            if (st.slowActive) st.wasPlaying = false;
+            pauseVideoElement(v);
+          }
+        };
+        v.addEventListener('play', st.onPauseGuard);
+      }
+    }
     function clearRamp(st) {
       if (st.rampTimer) {
         clearTimeout(st.rampTimer);
@@ -406,7 +474,7 @@ function agentExpression(rate, loop, mute) {
       st.rampTarget = target;
       var idx = 0;
       function nextStep() {
-        if (st.slowActive || st.target !== target) {
+        if (st.slowActive || st.target !== target || S.forcePause) {
           clearRamp(st);
           return;
         }
@@ -422,27 +490,35 @@ function agentExpression(rate, loop, mute) {
       }
       nextStep();
     }
-    function applyVideo(v, target, loopOn, muteOn) {
+    function applyVideo(v, target, loopOn, muteOn, pauseOn) {
       var st = S.vids.get(v);
       if (!st) {
         st = {
           timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
           onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
-          onMuteGuard: null, muteManaged: false, rampTimer: null, rampTarget: null,
-          lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
+          onMuteGuard: null, muteManaged: false, onPauseGuard: null, rampTimer: null,
+          rampTarget: null, lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
         };
         S.vids.set(v, st);
       }
       st.target = target;
       applyLoop(v, st, loopOn);
       applyMute(v, st, muteOn);
+      applyPauseGuard(v, st);
       if (target < NATIVE_MIN - 1e-9) {
         clearRamp(st);
         st.lastPlayWall = 0;
         startSlow(v, st);
       } else {
         if (st.slowActive || st.timer) stopSlow(v, st);
+        if (pauseOn) {
+          clearRamp(st);
+          st.lastPlayWall = 0;
+          setNativeRate(v, target >= 6.0 && v.readyState < 2 ? 1.0 : target);
+          pauseVideoElement(v);
+          return;
+        }
         if (st.rampTimer && st.rampTarget === target) return;
         if (target >= 6.0 && v.readyState < 2) {
           clearRamp(st);
@@ -483,16 +559,170 @@ function agentExpression(rate, loop, mute) {
         }
       }
     }
-    function apply(target, loopOn, muteOn) {
-      if (typeof document === 'undefined') return -1;
+    function findActiveVideo(list) {
+      if (!list || list.length === 0) return null;
+      if (list.length === 1) return list[0];
+      var vw = (typeof window !== 'undefined' && window.innerWidth) || document.documentElement.clientWidth || 0;
+      var vh = (typeof window !== 'undefined' && window.innerHeight) || document.documentElement.clientHeight || 0;
+      var best = null;
+      var bestArea = -1;
+      for (var i = 0; i < list.length; i++) {
+        var v = list[i];
+        var r = v.getBoundingClientRect ? v.getBoundingClientRect() : null;
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        var ix = Math.max(0, Math.min(r.right, vw || r.right) - Math.max(r.left, 0));
+        var iy = Math.max(0, Math.min(r.bottom, vh || r.bottom) - Math.max(r.top, 0));
+        var area = ix * iy;
+        if (area > bestArea) {
+          bestArea = area;
+          best = v;
+        }
+      }
+      if (best && bestArea > 0) return best;
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].currentTime > 0 && !list[j].ended) return list[j];
+      }
+      return list[0];
+    }
+    function resumeVideo(v, st) {
+      if (!v) return;
+      if (st && st.slowActive) {
+        st.wasPlaying = true;
+        st.last = Date.now();
+        return;
+      }
+      try { if (v.ended) v.currentTime = 0; } catch (e) {}
+      var wxv = getWxVideo(v);
+      if (wxv && typeof wxv.play === 'function') {
+        try { wxv.play(); return; } catch (e) {}
+      }
+      try {
+        var p = v.play();
+        if (p && p.catch) p.catch(function(){});
+      } catch (e) {}
+    }
+    function parseDigits(text) {
+      var s = String(text || '').replace(/\\s+/g, '');
+      if (!/^\\d+$/.test(s)) return null;
+      var n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+    }
+    function readPopcorn() {
+      if (typeof document === 'undefined') return null;
+      // 1. 优先读取底部角标“笔笔省爆米花 已得”
+      var tags = document.querySelectorAll('wx-third-biz-tag');
+      for (var i = 0; i < tags.length; i++) {
+        var tag = tags[i];
+        var labelEl = tag.querySelector('.biz-tag--ellipsis');
+        var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
+        if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
+        var numEls = tag.querySelectorAll('.biz-tag--number');
+        if (numEls && numEls.length > 0) {
+          var buf = '';
+          for (var j = 0; j < numEls.length; j++) {
+            buf += (numEls[j].textContent || '').trim();
+          }
+          var parsed = parseDigits(buf);
+          if (parsed !== null) return { score: parsed, source: 'tag' };
+        }
+        var w = tag.__wxElement;
+        if (w && w.data && typeof w.data.count === 'number' && Number.isFinite(w.data.count) && w.data.count >= 0) {
+          return { score: Math.floor(w.data.count), source: 'tag' };
+        }
+      }
+      // 2. 获取不到时回退读取“今日获得爆米花”弹窗数值
+      var dlgs = document.querySelectorAll('wx-third-biz-dialog');
+      for (var k = 0; k < dlgs.length; k++) {
+        var dlg = dlgs[k];
+        var dLabel = dlg.querySelector('.biz-dialog--label');
+        var dLabelTxt = dLabel ? (dLabel.textContent || '') : '';
+        if (dLabelTxt.indexOf('爆米花') !== -1) {
+          var dNum = dlg.querySelector('.biz-dialog--number');
+          if (dNum) {
+            var dp = parseDigits(dNum.textContent || '');
+            if (dp !== null) return { score: dp, source: 'dialog' };
+          }
+        }
+        var dw = dlg.__wxElement;
+        if (dw && dw.data && dw.data.showDetailDialog !== false &&
+            typeof dw.data.count === 'number' && Number.isFinite(dw.data.count) && dw.data.count >= 0) {
+          return { score: Math.floor(dw.data.count), source: 'dialog' };
+        }
+      }
+      var panels = document.querySelectorAll('.biz-dialog--third-biz-detail-panel, .biz-dialog--label');
+      for (var m = 0; m < panels.length; m++) {
+        var panel = panels[m];
+        var pt = (panel.innerText || panel.textContent || '');
+        var match = pt.match(/今日获得爆米花\\s*(\\d+)/);
+        if (match) {
+          var mp = parseDigits(match[1]);
+          if (mp !== null) return { score: mp, source: 'dialog' };
+        }
+        if (panel.classList && panel.classList.contains('biz-dialog--label') &&
+            pt.indexOf('今日获得爆米花') !== -1 && panel.nextElementSibling) {
+          var sp = parseDigits(panel.nextElementSibling.textContent || '');
+          if (sp !== null) return { score: sp, source: 'dialog' };
+        }
+      }
+      return null;
+    }
+    function pickSelfProfile(items) {
+      if (!Array.isArray(items)) return null;
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (!it || it.isSelf !== true) continue;
+        var nick = String(it.showUsername || it.username || '').trim();
+        var avatar = String(it.showUserAvatarUrl || it.userAvatarUrl || '').trim();
+        if (nick || avatar) return { nickname: nick, avatarUrl: avatar };
+      }
+      return null;
+    }
+    function readUserProfile() {
+      if (typeof document === 'undefined') return null;
+      var dlgs = document.querySelectorAll('wx-comment-dialog');
+      for (var i = 0; i < dlgs.length; i++) {
+        var w = dlgs[i].__wxElement;
+        var d = w && w.data;
+        if (!d) continue;
+        var found = pickSelfProfile(d.list);
+        if (found) return found;
+        if (d.replyListMap && typeof d.replyListMap === 'object') {
+          var keys = Object.keys(d.replyListMap);
+          for (var j = 0; j < keys.length; j++) {
+            found = pickSelfProfile(d.replyListMap[keys[j]]);
+            if (found) return found;
+          }
+        }
+      }
+      return null;
+    }
+    function apply(target, loopOn, muteOn, pauseOn, resumeToken) {
+      if (typeof document === 'undefined') return { videos: -1, playing: 0, popcorn: null, profile: null };
+      S.forcePause = !!pauseOn;
+      var doResume = (!S.forcePause && resumeToken > 0 && S.lastResumeToken !== resumeToken);
+      if (doResume) S.lastResumeToken = resumeToken;
       var list = document.querySelectorAll('video');
-      for (var i = 0; i < list.length; i++) applyVideo(list[i], target, loopOn, muteOn);
-      return list.length;
+      for (var i = 0; i < list.length; i++) applyVideo(list[i], target, loopOn, muteOn, S.forcePause);
+      if (doResume) {
+        var active = findActiveVideo(list);
+        if (active) resumeVideo(active, S.vids.get(active));
+      }
+      var playingCount = 0;
+      for (var k = 0; k < list.length; k++) {
+        var v = list[k];
+        var st = S.vids.get(v);
+        if (st && st.slowActive) {
+          if (st.wasPlaying && !S.forcePause) playingCount++;
+        } else if (!v.paused && !v.ended) {
+          playingCount++;
+        }
+      }
+      return { videos: list.length, playing: playingCount, popcorn: readPopcorn(), profile: readUserProfile() };
     }
     if (!S.timer) {
-      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute); }, 800);
+      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute, S.forcePause, 0); }, 800);
     }
-    return apply(R, L, M);
+    return apply(R, L, M, FP, RT);
   })()`;
 }
 
@@ -525,20 +755,89 @@ function isTarget(conn) {
   return conn.appid === TARGET_APPID;
 }
 
+function assignTargetSlot(conn) {
+  if (conn.slot !== null) return conn.slot;
+  const used = new Set();
+  for (const c of miniapps) {
+    if (c !== conn && isTarget(c) && c.slot !== null) used.add(c.slot);
+  }
+  let slot = 1;
+  while (used.has(slot)) slot++;
+  conn.slot = slot;
+  return slot;
+}
+
+function updatePopcornState(conn, bestPopcorn, needFullScan, limit = POPCORN_LIMIT, confirmTicks = RESET_CONFIRM_TICKS) {
+  let actionNeeded = false;
+  if (bestPopcorn !== null) {
+    conn.popcornScore = bestPopcorn.score;
+    conn.popcornSource = bestPopcorn.source;
+    conn.popcornUpdatedAt = Date.now();
+    if (conn.popcornScore >= limit) {
+      conn.belowLimitStreak = 0;
+      if (!conn.pausedByLimit) {
+        conn.pausedByLimit = true;
+        actionNeeded = true;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${conn.popcornScore} >= ${limit}, pausing`);
+      }
+    } else if (conn.pausedByLimit) {
+      conn.belowLimitStreak += 1;
+      if (conn.belowLimitStreak >= confirmTicks) {
+        conn.pausedByLimit = false;
+        conn.belowLimitStreak = 0;
+        conn.resumeToken += 1;
+        actionNeeded = true;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${conn.popcornScore} < ${limit}, auto-resuming (token=${conn.resumeToken})`);
+      }
+    }
+  } else if (needFullScan) {
+    conn.popcornScore = null;
+    conn.popcornSource = null;
+  }
+  return actionNeeded;
+}
+
 async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
-  const r = await conn.evaluate(agentExpression(desiredRate, desiredLoop, desiredMute), contextId, timeoutMs);
+  const r = await conn.evaluate(
+    agentExpression(desiredRate, desiredLoop, desiredMute, conn.pausedByLimit, conn.resumeToken),
+    contextId,
+    timeoutMs,
+  );
   if (!r.ok) {
     if (r.error && r.error.includes('Cannot find context')) {
       conn.videoCtx.delete(contextId);
+      conn.popcornCtx.delete(contextId);
       conn.knownCtx.delete(contextId);
-      return { ok: false, missing: true, count: 0 };
+      return { ok: false, missing: true, count: 0, playing: 0, popcorn: null, profile: null };
     }
-    return { ok: false, missing: false, count: 0 };
+    return { ok: false, missing: false, count: 0, playing: 0, popcorn: null, profile: null };
   }
   conn.knownCtx.add(contextId);
-  const count = typeof r.value === 'number' ? r.value : 0;
+  let count = 0;
+  let playing = 0;
+  let popcorn = null;
+  let profile = null;
+  if (typeof r.value === 'number') {
+    count = r.value;
+  } else if (r.value && typeof r.value === 'object') {
+    count = typeof r.value.videos === 'number' ? r.value.videos : 0;
+    playing = typeof r.value.playing === 'number' ? r.value.playing : 0;
+    if (r.value.popcorn && typeof r.value.popcorn.score === 'number' && Number.isFinite(r.value.popcorn.score)) {
+      popcorn = {
+        score: Math.floor(r.value.popcorn.score),
+        source: r.value.popcorn.source || 'tag',
+      };
+    }
+    if (r.value.profile && typeof r.value.profile === 'object') {
+      const nickname = typeof r.value.profile.nickname === 'string' ? r.value.profile.nickname.trim() : '';
+      const avatarUrl = typeof r.value.profile.avatarUrl === 'string' ? r.value.profile.avatarUrl.trim() : '';
+      if (nickname || avatarUrl) profile = { nickname, avatarUrl };
+    }
+  }
   if (count > 0) conn.videoCtx.add(contextId);
-  return { ok: true, missing: false, count };
+  if (popcorn !== null) conn.popcornCtx.add(contextId);
+  else conn.popcornCtx.delete(contextId);
+  return { ok: true, missing: false, count, playing, popcorn, profile };
 }
 
 let activeTick = null;
@@ -549,18 +848,25 @@ async function runTick(force = false) {
   for (const conn of miniapps) {
     if (conn.appid && !isTarget(conn)) {
       conn.videoCount = 0;
+      conn.playingCount = 0;
+      conn.popcornScore = null;
+      conn.popcornSource = null;
       continue;
     }
     if (!conn.appid) {
       await identifyAppid(conn);
       if (!isTarget(conn)) {
         conn.videoCount = 0;
+        conn.playingCount = 0;
+        conn.popcornScore = null;
+        conn.popcornSource = null;
         continue;
       }
     }
+    assignTargetSlot(conn);
 
     const now = Date.now();
-    let contexts = Array.from(conn.videoCtx);
+    let contexts = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
     const needFullScan = force || contexts.length === 0 || now - conn.lastFullScan > 8000;
     if (needFullScan) {
       const scanMax = Math.max(12, conn.maxContextId);
@@ -571,7 +877,21 @@ async function runTick(force = false) {
     }
 
     let total = 0;
+    let totalPlaying = 0;
     let maxAlive = 0;
+    let bestPopcorn = null;
+    let bestPopcornHasVideo = false;
+    let foundProfile = null;
+    const absorbPopcorn = (r) => {
+      if (!r || !r.ok) return;
+      if (r.profile && !foundProfile) foundProfile = r.profile;
+      if (r.popcorn === null) return;
+      const hasVideo = r.count > 0;
+      if (bestPopcorn === null || (hasVideo && !bestPopcornHasVideo)) {
+        bestPopcorn = r.popcorn;
+        bestPopcornHasVideo = hasVideo;
+      }
+    };
     const results = await Promise.all(contexts.map(async (cid) => {
       const r = await evaluateAgent(conn, cid);
       return { cid, ...r };
@@ -580,6 +900,8 @@ async function runTick(force = false) {
       if (r.ok) {
         if (r.cid > maxAlive) maxAlive = r.cid;
         if (r.count > 0) total += r.count;
+        if (r.playing > 0) totalPlaying += r.playing;
+        absorbPopcorn(r);
       }
     }
     // Expand upper context bound dynamically when active IDs approach the ceiling or no video was found yet.
@@ -597,6 +919,8 @@ async function runTick(force = false) {
             misses = 0;
             if (extra.cid > conn.maxContextId) conn.maxContextId = Math.min(64, extra.cid + 4);
             if (extra.count > 0) total += extra.count;
+            if (extra.playing > 0) totalPlaying += extra.playing;
+            absorbPopcorn(extra);
           } else if (extra.missing) {
             misses++;
           } else {
@@ -607,9 +931,29 @@ async function runTick(force = false) {
       }
     }
     conn.videoCount = total;
+    conn.playingCount = totalPlaying;
+    if (foundProfile) {
+      const changed = (foundProfile.nickname && foundProfile.nickname !== conn.userNickname) ||
+        (foundProfile.avatarUrl && foundProfile.avatarUrl !== conn.userAvatarUrl);
+      if (foundProfile.nickname) conn.userNickname = foundProfile.nickname;
+      if (foundProfile.avatarUrl) conn.userAvatarUrl = foundProfile.avatarUrl;
+      if (changed) {
+        log(`[miniapp:${conn.id}] profile nickname=${conn.userNickname || '-'} avatar=${conn.userAvatarUrl ? 'yes' : 'no'}`);
+      }
+    }
 
-    // If all cached video contexts vanished, rescan on the next tick.
-    if (conn.videoCtx.size === 0 && conn.videoCount === 0) conn.lastFullScan = 0;
+    if (updatePopcornState(conn, bestPopcorn, needFullScan)) {
+      const actionContexts = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
+      if (actionContexts.length > 0) {
+        const after = await Promise.all(actionContexts.map((cid) => evaluateAgent(conn, cid)));
+        conn.playingCount = after.reduce((sum, r) => sum + (r.ok && r.playing > 0 ? r.playing : 0), 0);
+      }
+    }
+
+    // If all cached video/popcorn contexts vanished, rescan on the next tick.
+    if ((conn.videoCtx.size === 0 && conn.videoCount === 0) || (conn.popcornCtx.size === 0 && bestPopcorn === null)) {
+      conn.lastFullScan = 0;
+    }
   }
 }
 
@@ -638,17 +982,36 @@ function tick(force = false) {
   return queuedTick;
 }
 
+function windowSnapshots() {
+  const targets = Array.from(miniapps)
+    .filter(isTarget)
+    .sort((a, b) => (a.connSeq || 0) - (b.connSeq || 0));
+  return targets.map((c, idx) => ({
+    id: c.id,
+    slot: idx + 1,
+    videos: c.videoCount || 0,
+    playing: c.playingCount || 0,
+    popcorn: c.popcornScore,
+    popcornSource: c.popcornSource,
+    pausedByLimit: !!c.pausedByLimit,
+    userNickname: c.userNickname || null,
+    userAvatarUrl: c.userAvatarUrl || null,
+  }));
+}
+
 function statusPayload() {
-  const targets = Array.from(miniapps).filter(isTarget);
-  const videos = targets.reduce((sum, c) => sum + (c.videoCount || 0), 0);
+  const windows = windowSnapshots();
+  const videos = windows.reduce((sum, w) => sum + (w.videos || 0), 0);
   return {
     ok: true,
     rate: desiredRate,
     loop: desiredLoop,
     mute: desiredMute,
-    miniapps: targets.length,
+    popcornLimit: POPCORN_LIMIT,
+    miniapps: windows.length,
     videos,
-    connected: targets.length > 0,
+    windows,
+    connected: windows.length > 0,
   };
 }
 
@@ -706,13 +1069,15 @@ const CONTROL_HTML = `<!doctype html>
 <div class="grid" id="grid"></div>
 <div class="row"><button onclick="adjust(-0.25)">－ 0.25</button><button onclick="setRate(1)">重置 1.0x</button><button onclick="adjust(0.25)">＋ 0.25</button></div>
 <div class="foot">快捷键：Ctrl+Alt+↑ 加速 / Ctrl+Alt+↓ 减速（每次 0.1）/ Ctrl+Alt+0 重置<br>支持 0.01x ~ 10x。低于 0.0625x 时使用逐帧慢放（无音频）。插件会持续保持倍速。</div>
+<div class="foot" id="popcorn">窗口积分进度　暂无短剧窗口</div>
 </div><script>
 const rates=[0.01,0.0625,0.1,0.25,0.5,0.75,1,1.25,1.5,2,2.5,3,5,8,10];
 const grid=document.getElementById('grid');
 rates.forEach(r=>{const b=document.createElement('button');b.textContent=r+'x';b.dataset.rate=r;b.onclick=()=>setRate(r);grid.appendChild(b)});
 function fmtRate(r){return String(Number(r).toFixed(4)).replace(/0+$/,'').replace(/\.$/,'')}
+function fmtPopcorn(s){const ws=s.windows||[];if(!ws.length)return '窗口积分进度　暂无短剧窗口';const lim=s.popcornLimit||38000;return '窗口积分进度　'+ws.map((w,i)=>{const label=w.userNickname||('窗口'+(i+1));const img=w.userAvatarUrl?('<img src="'+w.userAvatarUrl.replace(/"/g,'&quot;')+'" style="width:16px;height:16px;border-radius:50%;vertical-align:middle;margin-right:4px">'):'';const val=w.popcorn==null?'待播放':(w.popcorn+'/'+lim+(w.pausedByLimit?' (已暂停)':''));return img+label.replace(/[<>&]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;'}[c]))+'：'+val}).join('　')}
 async function call(path,body){const opt=body?{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}:{};const r=await fetch(path,opt);return r.json()}
-async function refresh(){try{const s=await call('/api/status');document.getElementById('status').innerHTML=s.connected?('已连接：<b>'+s.miniapps+'</b> 个短剧窗口　视频：<b>'+s.videos+'</b> 个　当前倍速：<b>'+fmtRate(s.rate)+'x</b>'):'等待短剧窗口… 请在微信中打开「绿泡泡短剧」';document.querySelectorAll('#grid button').forEach(b=>b.classList.toggle('active',Number(b.dataset.rate)===s.rate))}catch(e){document.getElementById('status').textContent='后台服务未启动'}}
+async function refresh(){try{const s=await call('/api/status');document.getElementById('status').innerHTML=s.connected?('已连接：<b>'+s.miniapps+'</b> 个短剧窗口　视频：<b>'+s.videos+'</b> 个　当前倍速：<b>'+fmtRate(s.rate)+'x</b>'):'等待短剧窗口… 请在微信中打开「绿泡泡短剧」';document.getElementById('popcorn').innerHTML=fmtPopcorn(s);document.querySelectorAll('#grid button').forEach(b=>b.classList.toggle('active',Number(b.dataset.rate)===s.rate))}catch(e){document.getElementById('status').textContent='后台服务未启动'}}
 async function setRate(r){await call('/api/speed',{rate:r});refresh()}
 async function adjust(d){await call('/api/adjust',{delta:d});refresh()}
 refresh();setInterval(refresh,1000);
@@ -737,6 +1102,11 @@ const httpServer = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && path === '/api/status') {
       sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'GET' && path === '/api/popcorn') {
+      sendJson(res, 200, { ok: true, popcornLimit: POPCORN_LIMIT, windows: windowSnapshots() });
       return;
     }
 
@@ -792,16 +1162,31 @@ const httpServer = http.createServer(async (req, res) => {
   }
 });
 
-httpServer.on('error', (e) => {
-  log(`[http] server error: ${e.message}`);
-  process.exit(1);
-});
+if (require.main === module) {
+  startServers();
+  httpServer.on('error', (e) => {
+    log(`[http] server error: ${e.message}`);
+    process.exit(1);
+  });
 
-httpServer.listen(HTTP_PORT, '127.0.0.1', () => {
-  log(`[http] http://127.0.0.1:${HTTP_PORT}`);
-});
+  httpServer.listen(HTTP_PORT, '127.0.0.1', () => {
+    log(`[http] http://127.0.0.1:${HTTP_PORT}`);
+  });
 
-setInterval(() => { tick(false).catch((e) => log('[tick] error', e.message)); }, 1200).unref();
+  setInterval(() => { tick(false).catch((e) => log('[tick] error', e.message)); }, 1200).unref();
 
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+}
+
+module.exports = {
+  BRIDGE_VERSION,
+  POPCORN_LIMIT,
+  RESET_CONFIRM_TICKS,
+  MiniappConnection,
+  agentExpression,
+  assignTargetSlot,
+  updatePopcornState,
+  windowSnapshots,
+  statusPayload,
+};
