@@ -542,6 +542,17 @@ class Injector(threading.Thread):
         m = re.search(r"(\d+)", tail)
         return int(m.group(1)) if m else 0
 
+    @staticmethod
+    def _is_valid_offset_config(cfg):
+        if not isinstance(cfg, dict) or not cfg.get("LoadStartHookOffset"):
+            return False
+        if cfg.get("ClassicDevtoolsOffset"):
+            return True
+        mini = cfg.get("MiniAppConfigStructOffsets")
+        if isinstance(mini, dict):
+            return mini.get("AppIdOffset") is not None
+        return True
+
     def load_config_for(self, session, version):
         if version <= 0:
             raise RuntimeError("无法识别 WMPF 版本")
@@ -550,9 +561,10 @@ class Injector(threading.Thread):
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     cfg = json.load(f)
-                if isinstance(cfg, dict) and cfg.get("LoadStartHookOffset"):
+                if self._is_valid_offset_config(cfg):
                     cfg["Version"] = version
                     return cfg
+                log("outdated offset cache (missing AppIdOffset), regenerating:", path)
             except Exception as e:
                 log("invalid offset cache, regenerating:", path, e)
 

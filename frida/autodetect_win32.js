@@ -673,6 +673,36 @@ const recoverWebSocketUrlOffset = (instructions, launchExpression) => {
     return Array.from(unique)[0];
 };
 
+const recoverAppIdOffset = (instructions, launchExpression) => {
+    const launchKey = expressionKey(launchExpression);
+    const candidates = [];
+
+    for (let index = 0; index < instructions.length; index++) {
+        const comparison = comparisonMemoryAndImmediate(instructions[index]);
+        if (
+            comparison === null ||
+            comparison.immediate !== 0 ||
+            comparison.memory.size !== 1
+        ) {
+            continue;
+        }
+        const stringOffset = comparison.displacement - 23;
+        if (stringOffset < 0 || stringOffset > 0x1000) {
+            continue;
+        }
+        const base = resolveRegister(instructions, index, comparison.baseRegister);
+        if (base !== null && expressionKey(base) === launchKey) {
+            candidates.push(stringOffset);
+        }
+    }
+
+    const unique = new Set(candidates);
+    if (unique.size !== 1) {
+        throw new Error(`appId string: expected one offset, found ${unique.size}`);
+    }
+    return Array.from(unique)[0];
+};
+
 const findFirstCall = (module, entry) => {
     for (const instruction of disassemble(module, entry, 0x600)) {
         const target = directCallTarget(module, instruction);
@@ -767,7 +797,9 @@ const detectModern = (module, functions, xrefs, loadStart) => {
     }
 
     const launchExpression = loadExpression(argumentExpression(0), startGuard.rootOffsets[0]);
+    const appIdOffset = recoverAppIdOffset(loadInstructions, launchExpression);
     const websocketUrlOffset = recoverWebSocketUrlOffset(startInstructions, launchExpression);
+    assertFieldOffset("appId string", appIdOffset, 8);
     assertFieldOffset("scene", startGuard.sceneOffset, 4);
     assertFieldOffset("remote debug mode", startGuard.modeOffset, 4);
     assertFieldOffset("websocket URL string", websocketUrlOffset, 8);
@@ -784,6 +816,7 @@ const detectModern = (module, functions, xrefs, loadStart) => {
         MiniAppConfigStructOffsets: {
             LaunchConfigOffsets: [...serverChain, startGuard.rootOffsets[0]],
             RemoteDebugConfigOffsets: startGuard.rootOffsets.slice(1),
+            AppIdOffset: appIdOffset,
             SceneOffset: startGuard.sceneOffset,
             WebSocketURLStringOffset: websocketUrlOffset,
             RemoteDebugModeOffset: startGuard.modeOffset,

@@ -76,11 +76,27 @@ const patchCDPFilter = (base, config) => {
     });
 };
 
+const readSso = (slot) => {
+    if (!slot || slot.isNull()) return "";
+    const marker = slot.add(23).readS8();
+    if (marker < 0) {
+        const lenVal = slot.add(8).readU64();
+        if (lenVal.compare(0) <= 0 || lenVal.compare(180) > 0) return "";
+        const dataPtr = slot.readPointer();
+        if (dataPtr.isNull()) return "";
+        return dataPtr.readUtf8String(lenVal.toNumber()) || "";
+    }
+    if (marker <= 0 || marker > 22) return "";
+    return slot.readUtf8String(marker) || "";
+};
+
 const handleOnLoadStart = (a1, config) => {
+    if (!a1 || a1.isNull()) return false;
     let miniappLaunchConfigPtr;
     let remoteDebugConfigPtr;
     let miniappScenePtr;
 
+    const targetAppId = config.TargetAppId || "wx404dde55fb12df78";
     const structOffsets = config.MiniAppConfigStructOffsets
         ? config.MiniAppConfigStructOffsets
         : config.SceneOffsets;
@@ -105,18 +121,33 @@ const handleOnLoadStart = (a1, config) => {
         // later wmpf builds (win32)
         const launchConfigOffsets = structOffsets.LaunchConfigOffsets;
         const remoteDebugConfigOffsets = structOffsets.RemoteDebugConfigOffsets;
-        miniappLaunchConfigPtr = a1
-            .add(launchConfigOffsets[0])
-            .readPointer()
-            .add(launchConfigOffsets[1])
-            .readPointer()
-            .add(launchConfigOffsets[2])
-            .readPointer();
-        remoteDebugConfigPtr = miniappLaunchConfigPtr
+        const indexPtr = a1.add(launchConfigOffsets[0]).readPointer();
+        if (!indexPtr || indexPtr.isNull()) return false;
+        if (structOffsets.AppIdOffset !== undefined) {
+            let appid = "";
+            try {
+                appid = readSso(indexPtr.add(structOffsets.AppIdOffset));
+            } catch (e) {
+                send(`[hook] appid read error: ${e}`);
+            }
+            if (appid !== targetAppId) {
+                if (appid) send(`[hook] appid=${appid} skip (not target)`);
+                return false;
+            }
+            send(`[hook] appid=${appid} matched target`);
+        }
+        const serverPtr = indexPtr.add(launchConfigOffsets[1]).readPointer();
+        if (!serverPtr || serverPtr.isNull()) return false;
+        miniappLaunchConfigPtr = serverPtr.add(launchConfigOffsets[2]).readPointer();
+        if (!miniappLaunchConfigPtr || miniappLaunchConfigPtr.isNull()) return false;
+        const remoteContainer = miniappLaunchConfigPtr
             .add(remoteDebugConfigOffsets[0])
-            .readPointer()
+            .readPointer();
+        if (!remoteContainer || remoteContainer.isNull()) return false;
+        remoteDebugConfigPtr = remoteContainer
             .add(remoteDebugConfigOffsets[1])
             .readPointer();
+        if (!remoteDebugConfigPtr || remoteDebugConfigPtr.isNull()) return false;
 
         miniappScenePtr = remoteDebugConfigPtr.add(structOffsets.SceneOffset);
     }
@@ -215,19 +246,6 @@ const patchClassicDevtools = (mainModule, config) => {
     const inModule = (value) =>
         !value.isNull() && value.compare(base) >= 0 && value.compare(moduleEnd) < 0;
 
-    const readSso = (slot) => {
-        if (!slot || slot.isNull()) return "";
-        const marker = slot.add(23).readS8();
-        if (marker < 0) {
-            const lenVal = slot.add(8).readU64();
-            if (lenVal.compare(0) <= 0 || lenVal.compare(180) > 0) return "";
-            const dataPtr = slot.readPointer();
-            if (dataPtr.isNull()) return "";
-            return dataPtr.readUtf8String(lenVal.toNumber()) || "";
-        }
-        if (marker <= 0 || marker > 22) return "";
-        return slot.readUtf8String(marker) || "";
-    };
     const describe = (container) => {
         let appid = "";
         let title = "";
@@ -316,14 +334,14 @@ const patchOnLoadStart = (base, config) => {
     // xref: AppletIndexContainer::OnLoadStart
     Interceptor.attach(base.add(config.LoadStartHookOffset), {
         onEnter(args) {
+            // Skip non-target miniapps and known-crash scene 1000 before mutating debug_flag.
+            if (!handleOnLoadStart(args[0], config)) {
+                return;
+            }
             send(
                 `[inteceptor] AppletIndexContainer::OnLoadStart onEnter, ` +
                 `indexContainer.this: ${args[0]}`,
             );
-            // Skip known-crash scene 1000 before mutating debug_flag.
-            if (!handleOnLoadStart(args[0], config)) {
-                return;
-            }
             // write debug_flag to 0x1
             if (args[1].and(0xff).toInt32() !== 1) {
                 args[1] = args[1].and(ptr("0xffffffffffffff00")).or(1);
