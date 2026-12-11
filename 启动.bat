@@ -22,21 +22,10 @@ if not defined PY if not defined PYW (
     exit /b 1
 )
 
-if not defined PY goto :launch
-
-"%PY%" "%~dp0app\main.py" --check-elevation
-if not "%errorlevel%"=="2" goto :launch
-
-echo 检测到微信以管理员权限运行，正在请求管理员权限启动插件...
-set "GB_RUN_EXE=%PYW%"
-if not defined GB_RUN_EXE set "GB_RUN_EXE=%PY%"
-set "GB_APP_SCRIPT=%~dp0app\main.py"
-set "GB_WORKDIR=%CD%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath $env:GB_RUN_EXE -ArgumentList ([char]34 + $env:GB_APP_SCRIPT + [char]34) -WorkingDirectory $env:GB_WORKDIR -Verb RunAs } catch { exit 1 }"
-exit /b %errorlevel%
-
-:launch
-if defined PYW (
+set "BRAND=%~dp0绿泡泡短剧助手.exe"
+if exist "%BRAND%" (
+    start "" "%BRAND%" "%~dp0app\main.py"
+) else if defined PYW (
     start "" "%PYW%" "%~dp0app\main.py"
 ) else (
     start "" "%PY%" "%~dp0app\main.py"

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""绿泡泡短剧倍速 - PC 微信小程序视频倍速控制器"""
+"""绿泡泡短剧助手 - PC 微信小程序视频倍速控制器"""
 
 import ctypes
 import ctypes.wintypes as wintypes
@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -26,6 +27,7 @@ ASSETS_DIR = os.path.join(ROOT, "assets")
 AVATARS_DIR = os.path.join(DATA_DIR, "avatars")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 PROFILES_PATH = os.path.join(DATA_DIR, "profiles.json")
+APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
@@ -272,31 +274,773 @@ def is_admin():
         return False
 
 
+# query | create thread | vm op/read/write — same rights Frida needs to attach
+_INJECT_ACCESS = 0x043A
+_QUERY_LIMITED = 0x1000
+_TH32CS_SNAPPROCESS = 0x00000002
+_WECHAT_HOSTS = ("weixin.exe", "wechat.exe")
+_WECHAT_NAMES = _WECHAT_HOSTS + ("wechatappex.exe",)
+_WM_SHOW_APP_NAME = "GreenBubbleDramaSpeed_Show"
+WM_SYSCOMMAND = 0x0112
+SC_MINIMIZE = 0xF020
+WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
+WM_RBUTTONUP = 0x0205
+WM_TRAY = 0x8001
+WM_NCLBUTTONDOWN = 0x00A1
+HTCAPTION = 2
+GA_ROOT = 2
+GWLP_WNDPROC = -4
+DRAG_CLICK_SLOP = 4
+
+_k32 = None
+_u32 = None
+_WNDPROC = ctypes.WINFUNCTYPE(
+    ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+)
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def _kernel32():
+    global _k32
+    if _k32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32.GetModuleHandleW.restype = wintypes.HINSTANCE
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.ResetEvent.restype = wintypes.BOOL
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        _k32 = k32
+    return _k32
+
+
+def _user32():
+    global _u32
+    if _u32 is None:
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        u.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        u.GetAncestor.restype = wintypes.HWND
+        u.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.GetWindowLongPtrW.restype = ctypes.c_void_p
+        u.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        u.SetWindowLongPtrW.restype = ctypes.c_void_p
+        u.CallWindowProcW.argtypes = [
+            ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        u.CallWindowProcW.restype = ctypes.c_ssize_t
+        u.ReleaseCapture.argtypes = []
+        u.ReleaseCapture.restype = wintypes.BOOL
+        u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.SendMessageW.restype = ctypes.c_ssize_t
+        u.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+        u.RegisterWindowMessageW.restype = wintypes.UINT
+        u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        u.FindWindowW.restype = wintypes.HWND
+        u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.PostMessageW.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.BringWindowToTop.argtypes = [wintypes.HWND]
+        u.BringWindowToTop.restype = wintypes.BOOL
+        u.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        u.AttachThreadInput.restype = wintypes.BOOL
+        u.ChangeWindowMessageFilterEx.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p]
+        u.ChangeWindowMessageFilterEx.restype = wintypes.BOOL
+        u.GetShellWindow.argtypes = []
+        u.GetShellWindow.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+        u.PostQuitMessage.argtypes = [ctypes.c_int]
+        u.PostQuitMessage.restype = None
+        u.IsWindow.argtypes = [wintypes.HWND]
+        u.IsWindow.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        u.SetWindowPos.restype = wintypes.BOOL
+        _u32 = u
+    return _u32
+
+
+def _find_main_window(user32=None):
+    u = user32 or _user32()
+    hwnd = u.FindWindowW("TkTopLevel", APP_NAME)
+    if hwnd:
+        return int(hwnd)
+    hwnd = u.FindWindowW(None, APP_NAME)
+    return int(hwnd) if hwnd else 0
+
+
+def _snapshot_processes():
+    """Return (pid, ppid, exe name) using one toolhelp snapshot."""
+    if os.name != "nt":
+        return []
+    k32 = _kernel32()
+    snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return []
+    entry = _PROCESSENTRY32W()
+    entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+    rows = []
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            name = entry.szExeFile.split("\x00", 1)[0].lower()
+            rows.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), name))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return rows
+
+
+def _process_image_path(pid):
+    if os.name != "nt":
+        return ""
+    k32 = _kernel32()
+    handle = k32.OpenProcess(_QUERY_LIMITED, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _is_wxwork_process(pid):
+    return "wxwork" in _process_image_path(pid).lower()
+
+
 def needs_elevation_for_wechat():
-    """Return True if non-admin and any Weixin/WeChatAppEx process denies inject access."""
+    """Return True if non-admin and a WeChatAppEx main process denies inject access."""
     if os.name != "nt" or is_admin():
         return False
-    try:
-        import psutil
-    except Exception:
-        return False
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    for p in psutil.process_iter(["pid", "name", "exe"]):
+    k32 = _kernel32()
+    rows = _snapshot_processes()
+    names = {pid: name for pid, _ppid, name in rows}
+    for pid, ppid, name in rows:
+        if name != "wechatappex.exe":
+            continue
+        if names.get(ppid, "") not in _WECHAT_HOSTS:
+            continue
         try:
-            name = (p.info.get("name") or "").lower()
-            if name not in ("weixin.exe", "wechat.exe", "wechatappex.exe"):
+            if _is_wxwork_process(pid):
                 continue
-            exe = (p.info.get("exe") or "").lower()
-            if "wxwork" in exe:
-                continue
-            h = k32.OpenProcess(0x043A, False, int(p.info["pid"]))
-            if h:
-                k32.CloseHandle(h)
+            handle = k32.OpenProcess(_INJECT_ACCESS, False, int(pid))
+            if handle:
+                k32.CloseHandle(handle)
             elif ctypes.get_last_error() == 5:
                 return True
         except Exception:
             pass
     return False
+
+
+def _relaunch_elevated():
+    """Ask Windows to start this script elevated. True when the request is accepted."""
+    if os.name != "nt":
+        return False
+    script = os.path.abspath(__file__)
+    params = '"%s"' % script
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.ShellExecuteW.argtypes = [
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int,
+    ]
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    rc = shell32.ShellExecuteW(None, "runas", sys.executable, params, ROOT, 1)
+    ok = rc is not None and int(rc) > 32
+    if ok:
+        log("relaunch elevated")
+        try:
+            print("已请求管理员权限，程序将在新窗口中运行。")
+        except Exception:
+            pass
+    else:
+        log("relaunch elevated cancelled rc=", rc)
+    return ok
+
+
+_TRAY_HOST_CLASS = "GreenBubbleDramaSpeedTrayHost"
+_TRAY_HOST_TITLE = "GreenBubbleDramaSpeedTrayHost"
+_TRAY_VISIBLE_EVENT = "Local\\GreenBubbleDramaSpeed_TrayVisible"
+_TRAY_REQUEST_SHOW = "Local\\GreenBubbleDramaSpeed_RequestShow"
+_TRAY_REQUEST_EXIT = "Local\\GreenBubbleDramaSpeed_RequestExit"
+_TRAY_MSG_SHOW = "GreenBubbleDramaSpeed_TrayShow"
+_TRAY_MSG_HIDE = "GreenBubbleDramaSpeed_TrayHide"
+_TRAY_MSG_EXIT = "GreenBubbleDramaSpeed_TrayExit"
+_tray_host_cb = None
+
+
+class _WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt_x", wintypes.LONG),
+        ("pt_y", wintypes.LONG),
+    ]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+def _enable_privilege(name):
+    k32 = _kernel32()
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+    adv.LookupPrivilegeValueW.restype = wintypes.BOOL
+    adv.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    adv.AdjustTokenPrivileges.restype = wintypes.BOOL
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+    token = wintypes.HANDLE()
+    if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0020 | 0x0008, ctypes.byref(token)):
+        return False
+    try:
+        luid = LUID()
+        if not adv.LookupPrivilegeValueW(None, name, ctypes.byref(luid)):
+            return False
+        tp = TOKEN_PRIVILEGES()
+        tp.PrivilegeCount = 1
+        tp.Privileges[0].Luid = luid
+        tp.Privileges[0].Attributes = 0x00000002
+        if not adv.AdjustTokenPrivileges(token, False, ctypes.byref(tp), 0, None, None):
+            return False
+        return ctypes.get_last_error() == 0
+    finally:
+        k32.CloseHandle(token)
+
+
+def _spawn_medium_process(command):
+    """Start command outside the elevated process so Explorer will show its tray icon."""
+    if _spawn_medium_via_explorer(command):
+        return 1
+    return _spawn_medium_via_token(command)
+
+
+def _spawn_medium_via_explorer(command):
+    try:
+        import pythoncom
+        import win32com.client
+    except Exception as e:
+        log("spawn tray host: com import failed:", e)
+        return False
+    pythoncom.CoInitialize()
+    try:
+        windows = win32com.client.Dispatch("{9BA05972-F6A8-11CF-A442-00A0C90A8F39}")
+        shell = None
+        for i in range(int(windows.Count)):
+            try:
+                item = windows.Item(i)
+                if item and str(item.FullName).lower().endswith("explorer.exe"):
+                    shell = item.Document.Application
+                    break
+            except Exception:
+                continue
+        if shell is None:
+            try:
+                desktop = windows.FindWindowSW(0, 0, 8, 0, 1)
+                if desktop:
+                    shell = desktop.Document.Application
+            except Exception:
+                shell = None
+        if shell is None:
+            log("spawn tray host: explorer shell missing")
+            return False
+        exe = sys.executable
+        if exe.lower().endswith("python.exe"):
+            pyw = exe[:-len("python.exe")] + "pythonw.exe"
+            if os.path.exists(pyw):
+                exe = pyw
+        script = os.path.abspath(__file__)
+        shell.ShellExecute(exe, '"%s" %s' % (script, command), ROOT, "open", 0)
+        log("spawn tray host via explorer")
+        return True
+    except Exception as e:
+        log("spawn tray host com failed:", e)
+        return False
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _spawn_medium_via_token(command):
+    k32 = _kernel32()
+    user32 = _user32()
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    adv.OpenProcessToken.restype = wintypes.BOOL
+    adv.DuplicateTokenEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    adv.DuplicateTokenEx.restype = wintypes.BOOL
+    adv.CreateProcessWithTokenW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    adv.CreateProcessWithTokenW.restype = wintypes.BOOL
+
+    _enable_privilege("SeImpersonatePrivilege")
+    _enable_privilege("SeIncreaseQuotaPrivilege")
+    shell = user32.GetShellWindow()
+    if not shell:
+        log("spawn tray host: no shell window")
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(shell, ctypes.byref(pid))
+    process = k32.OpenProcess(0x0400, False, int(pid.value))
+    if not process:
+        log("spawn tray host: open explorer failed err=", ctypes.get_last_error())
+        return 0
+    token = wintypes.HANDLE()
+    dup = wintypes.HANDLE()
+    try:
+        if not adv.OpenProcessToken(process, 0x0002 | 0x0008, ctypes.byref(token)):
+            log("spawn tray host: explorer token failed err=", ctypes.get_last_error())
+            return 0
+        if not adv.DuplicateTokenEx(token, 0x02000000, None, 2, 1, ctypes.byref(dup)):
+            log("spawn tray host: duplicate token failed err=", ctypes.get_last_error())
+            return 0
+        exe = sys.executable
+        if exe.lower().endswith("python.exe"):
+            pyw = exe[:-len("python.exe")] + "pythonw.exe"
+            if os.path.exists(pyw):
+                exe = pyw
+        script = os.path.abspath(__file__)
+        cmdline = '"%s" "%s" %s' % (exe, script, command)
+        buf = ctypes.create_unicode_buffer(cmdline)
+        desktop = "winsta0\\default"
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.lpDesktop = desktop
+        pi = _PROCESS_INFORMATION()
+        ok = adv.CreateProcessWithTokenW(
+            dup, 0, exe, buf, 0x08000000, None, ROOT, ctypes.byref(si), ctypes.byref(pi),
+        )
+        if not ok:
+            log("spawn tray host failed err=", ctypes.get_last_error())
+            return 0
+        child = int(pi.dwProcessId)
+        log("spawn tray host pid=", child)
+        k32.CloseHandle(pi.hProcess)
+        k32.CloseHandle(pi.hThread)
+        return child
+    finally:
+        if dup:
+            k32.CloseHandle(dup)
+        if token:
+            k32.CloseHandle(token)
+        k32.CloseHandle(process)
+
+
+def _find_tray_host():
+    hwnd = _user32().FindWindowW(_TRAY_HOST_CLASS, _TRAY_HOST_TITLE)
+    return int(hwnd) if hwnd else 0
+
+
+def _post_tray_host(kind):
+    names = {"show": _TRAY_MSG_SHOW, "hide": _TRAY_MSG_HIDE, "exit": _TRAY_MSG_EXIT}
+    hwnd = _find_tray_host()
+    if not hwnd or kind not in names:
+        return False
+    user32 = _user32()
+    msg = user32.RegisterWindowMessageW(names[kind])
+    if not msg:
+        return False
+    return bool(user32.PostMessageW(hwnd, msg, 0, 0))
+
+
+def _wait_tray_visible(timeout_ms=1500):
+    k32 = _kernel32()
+    handle = k32.OpenEventW(0x00100000, False, _TRAY_VISIBLE_EVENT)
+    if not handle:
+        log("open tray event failed err=", ctypes.get_last_error())
+        return False
+    try:
+        return k32.WaitForSingleObject(handle, int(timeout_ms)) == 0
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _consume_tray_request(name):
+    """True once after the medium-integrity tray host signals this event."""
+    k32 = _kernel32()
+    handle = k32.OpenEventW(0x00100002, False, name)
+    if not handle:
+        return False
+    try:
+        if k32.WaitForSingleObject(handle, 0) != 0:
+            return False
+        k32.ResetEvent(handle)
+        return True
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _allow_lower_privilege_messages(hwnd):
+    """Let the medium-integrity tray host post show/close into an elevated window."""
+    if not hwnd:
+        return
+    user32 = _user32()
+    show_msg = int(user32.RegisterWindowMessageW(_WM_SHOW_APP_NAME) or 0)
+    for msg in (show_msg, 0x0010):
+        if not msg:
+            continue
+        if not user32.ChangeWindowMessageFilterEx(int(hwnd), int(msg), 1, None):
+            log("allow message failed msg=%s err=%s" % (msg, ctypes.get_last_error()))
+
+
+def _bring_to_front(hwnd):
+    if not hwnd:
+        return
+    user32 = _user32()
+    kernel32 = _kernel32()
+    hwnd = int(hwnd)
+    sw = 9 if user32.IsIconic(hwnd) else 5  # SW_RESTORE / SW_SHOW
+    user32.ShowWindow(hwnd, sw)
+    foreground = user32.GetForegroundWindow()
+    current = int(kernel32.GetCurrentThreadId())
+    other = 0
+    if foreground:
+        pid = wintypes.DWORD()
+        other = int(user32.GetWindowThreadProcessId(foreground, ctypes.byref(pid)) or 0)
+    attached = bool(other and other != current and user32.AttachThreadInput(other, current, True))
+    try:
+        focused = bool(user32.SetForegroundWindow(hwnd))
+        user32.BringWindowToTop(hwnd)
+        if not focused:
+            flags = 0x0043  # SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), 0, 0, 0, 0, flags)
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), 0, 0, 0, 0, flags)
+            user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(other, current, False)
+
+
+def _tray_host_main():
+    """Medium-integrity tray icon. Explorer hides icons owned by an elevated window."""
+    global _tray_host_cb
+    log("tray host started admin=%s pid=%s" % (is_admin(), os.getpid()))
+    k32 = _kernel32()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(_WNDCLASSW)]
+    user32.RegisterClassW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = ctypes.c_ssize_t
+    user32.GetMessageW.argtypes = [ctypes.POINTER(_MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = ctypes.c_int
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
+    user32.DispatchMessageW.restype = ctypes.c_ssize_t
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user32.FindWindowW.restype = wintypes.HWND
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    visible = k32.CreateEventW(None, True, False, _TRAY_VISIBLE_EVENT)
+    show_request = k32.CreateEventW(None, True, False, _TRAY_REQUEST_SHOW)
+    exit_request = k32.CreateEventW(None, True, False, _TRAY_REQUEST_EXIT)
+    if not visible or not show_request or not exit_request:
+        log("tray host event failed err=", ctypes.get_last_error())
+        return 1
+    state = {"hwnd": 0, "added": False, "hicon": None, "announced": False, "missing": 0, "quit": False, "menu_open": False}
+
+    def post_main(msg):
+        hwnd = _find_main_window(user32)
+        if not hwnd:
+            log("tray host cannot find main window")
+            return False
+        ok = bool(user32.PostMessageW(hwnd, msg, 0, 0))
+        if not ok:
+            log("tray host post failed msg=%s err=%s" % (msg, ctypes.get_last_error()))
+        return ok
+
+    def request_show():
+        log("tray host request show")
+        k32.SetEvent(show_request)
+        post_main(user32.RegisterWindowMessageW(_WM_SHOW_APP_NAME))
+        remove_icon()
+
+    def request_exit():
+        log("tray host request exit")
+        k32.SetEvent(exit_request)
+        post_main(0x0010)
+        remove_icon()
+
+    def remove_icon():
+        if not state["added"]:
+            return
+        try:
+            import win32gui
+            win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (int(state["hwnd"]), 1))
+        except Exception as e:
+            log("tray host delete failed:", e)
+        if state["hicon"]:
+            try:
+                import win32gui
+                win32gui.DestroyIcon(state["hicon"])
+            except Exception:
+                pass
+            state["hicon"] = None
+        state["added"] = False
+        k32.ResetEvent(visible)
+
+    def add_icon():
+        if state["added"]:
+            k32.SetEvent(visible)
+            return
+        import win32con
+        import win32gui
+        hicon = None
+        if os.path.exists(ICO_PATH):
+            hicon = win32gui.LoadImage(
+                0, ICO_PATH, win32con.IMAGE_ICON, 16, 16, win32con.LR_LOADFROMFILE,
+            )
+        if not hicon:
+            hicon = win32gui.LoadIcon(0, 32512)
+        flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
+        tip = APP_NAME
+        try:
+            if not state["announced"]:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
+                    int(state["hwnd"]), 1, flags | 0x10, WM_TRAY, hicon, tip,
+                    "已最小化到托盘，单击图标可恢复", 0, tip, 0x11,
+                ))
+                state["announced"] = True
+            else:
+                win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
+                    int(state["hwnd"]), 1, flags, WM_TRAY, hicon, tip,
+                ))
+        except Exception as e:
+            log("tray host add failed:", e)
+            if hicon:
+                try:
+                    win32gui.DestroyIcon(hicon)
+                except Exception:
+                    pass
+            return
+        state["hicon"] = hicon
+        state["added"] = True
+        k32.SetEvent(visible)
+        log("tray icon added")
+
+    def show_menu():
+        if state["menu_open"]:
+            return
+        import win32con
+        import win32gui
+        state["menu_open"] = True
+        menu = win32gui.CreatePopupMenu()
+        cmd = 0
+        try:
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 1, "显示")
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 2, "退出")
+            pos = win32gui.GetCursorPos()
+            user32.SetForegroundWindow(int(state["hwnd"]))
+            cmd = win32gui.TrackPopupMenu(
+                menu,
+                win32con.TPM_LEFTALIGN | win32con.TPM_BOTTOMALIGN | win32con.TPM_RETURNCMD | win32con.TPM_RIGHTBUTTON,
+                pos[0], pos[1], 0, int(state["hwnd"]), None,
+            ) or 0
+            user32.PostMessageW(int(state["hwnd"]), win32con.WM_NULL, 0, 0)
+        finally:
+            state["menu_open"] = False
+            win32gui.DestroyMenu(menu)
+        if cmd == 1:
+            request_show()
+        elif cmd == 2:
+            request_exit()
+
+    show_msg = user32.RegisterWindowMessageW(_TRAY_MSG_SHOW)
+    hide_msg = user32.RegisterWindowMessageW(_TRAY_MSG_HIDE)
+    exit_msg = user32.RegisterWindowMessageW(_TRAY_MSG_EXIT)
+
+    def wndproc(hwnd, msg, wparam, lparam):
+        try:
+            if msg == show_msg:
+                add_icon()
+                return 0
+            if msg == hide_msg:
+                remove_icon()
+                return 0
+            if msg == exit_msg or msg == 0x0002:
+                remove_icon()
+                user32.PostQuitMessage(0)
+                return 0
+            if msg == WM_TRAY:
+                lp = int(lparam) & 0xFFFF
+                if lp in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, 0x0400, 0x0401):
+                    request_show()
+                    return 0
+                if lp in (WM_RBUTTONUP, 0x007B):
+                    show_menu()
+                    return 0
+            if msg == 0x0113:
+                if _find_main_window(user32):
+                    state["missing"] = 0
+                else:
+                    state["missing"] += 1
+                    if state["missing"] >= 2:
+                        remove_icon()
+                        user32.PostQuitMessage(0)
+                return 0
+        except Exception as e:
+            log("tray host wndproc error:", e)
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    _tray_host_cb = _WNDPROC(wndproc)
+    wc = _WNDCLASSW()
+    wc.lpfnWndProc = ctypes.cast(_tray_host_cb, ctypes.c_void_p)
+    wc.hInstance = k32.GetModuleHandleW(None)
+    wc.lpszClassName = _TRAY_HOST_CLASS
+    atom = user32.RegisterClassW(ctypes.byref(wc))
+    if not atom and ctypes.get_last_error() not in (0, 1410):
+        log("tray host register class failed err=", ctypes.get_last_error())
+        return 1
+    hwnd = user32.CreateWindowExW(
+        0x08000080, _TRAY_HOST_CLASS, _TRAY_HOST_TITLE, 0x80000000,
+        0, 0, 0, 0, None, None, wc.hInstance, None,
+    )
+    if not hwnd:
+        log("tray host window failed err=", ctypes.get_last_error())
+        return 1
+    state["hwnd"] = int(hwnd)
+    user32.SetTimer(hwnd, 1, 1000, None)
+    log("tray host window ready")
+    message = _MSG()
+    while True:
+        rc = user32.GetMessageW(ctypes.byref(message), None, 0, 0)
+        if rc == 0 or rc == -1:
+            break
+        user32.TranslateMessage(ctypes.byref(message))
+        user32.DispatchMessageW(ctypes.byref(message))
+    remove_icon()
+    k32.CloseHandle(visible)
+    k32.CloseHandle(show_request)
+    k32.CloseHandle(exit_request)
+    return 0
 
 
 def clamp_rate(value, fallback=DEFAULT_RATE):
@@ -467,15 +1211,25 @@ class Injector(threading.Thread):
         self.failed = {}    # pid -> (attempts, retry_at)
         self.frida = None
         self.psutil = None
+        self._hook_source = None
         self._closed_hits = 0
         self._attach_block_until = 0.0
 
     def emit(self, kind, text):
         self.events.put((kind, text))
 
+    def _hook_source_text(self):
+        if self._hook_source is None:
+            path = os.path.join(ROOT, "frida", "hook_nofilter.js")
+            with open(path, "r", encoding="utf-8") as f:
+                self._hook_source = f.read()
+        return self._hook_source
+
     def run(self):
         try:
+            t_import = time.perf_counter()
             import frida
+            log("timing import_frida ms=%.0f" % ((time.perf_counter() - t_import) * 1000))
             import psutil
             self.frida = frida
             self.psutil = psutil
@@ -483,12 +1237,18 @@ class Injector(threading.Thread):
             self.emit("inject_error", "缺少依赖: %s" % e)
             log("import frida/psutil failed:", e)
             return
+        try:
+            self._hook_source_text()
+        except Exception as e:
+            log("read hook script failed:", e)
 
         self.emit("inject", "注入器已启动")
         while not self.stop_event.is_set():
             try:
                 # 新版微信进程名是 Weixin.exe，经典版是 WeChat.exe。
-                main_pids = self.find_main_pids(("weixin.exe", "wechat.exe"))
+                t_find = time.perf_counter()
+                main_pids = self.find_main_pids(_WECHAT_HOSTS)
+                find_ms = (time.perf_counter() - t_find) * 1000
                 main_set = set(main_pids)
                 for pid in list(self.failed.keys()):
                     if pid not in main_set:
@@ -503,6 +1263,7 @@ class Injector(threading.Thread):
                 if now < self._attach_block_until:
                     self.stop_event.wait(0.5)
                     continue
+                pending = []
                 for pid in main_pids:
                     if self.stop_event.is_set():
                         break
@@ -511,6 +1272,15 @@ class Injector(threading.Thread):
                     fail_info = self.failed.get(pid)
                     if fail_info and now < fail_info[1]:
                         continue
+                    pending.append(pid)
+                if pending:
+                    log(
+                        "timing find_pids ms=%.0f count=%d pending=%d"
+                        % (find_ms, len(main_pids), len(pending))
+                    )
+                for pid in pending:
+                    if self.stop_event.is_set():
+                        break
                     self.attach(pid)
             except Exception as e:
                 log("injector loop error:", e)
@@ -525,32 +1295,24 @@ class Injector(threading.Thread):
         except Exception:
             return False
 
-    def find_main_pids(self, parents=("weixin.exe",)):
+    def find_main_pids(self, parents=_WECHAT_HOSTS):
         """Return WeChatAppEx main process pids launched by the given host processes."""
         wanted = set(parents)
-        procs = []
-        names = {}
-        for p in self.psutil.process_iter(["pid", "name", "ppid", "exe"]):
-            try:
-                names[p.info["pid"]] = p.info["name"]
-                procs.append(p.info)
-            except Exception:
-                pass
+        rows = _snapshot_processes()
+        names = {pid: name for pid, _ppid, name in rows}
         out = []
-        for info in procs:
-            if (info.get("name") or "").lower() != "wechatappex.exe":
+        for pid, ppid, name in rows:
+            if name != "wechatappex.exe":
                 continue
-            parent_name = (names.get(info.get("ppid")) or "").lower()
-            exe = (info.get("exe") or "").lower()
-            if parent_name not in wanted:
+            if names.get(ppid, "") not in wanted:
                 continue
-            if "wxwork" in exe:
+            if _is_wxwork_process(pid):
                 continue
-            out.append(int(info["pid"]))
+            out.append(int(pid))
         return out
 
     def version_for(self, pid):
-        exe = self.psutil.Process(pid).exe()
+        exe = _process_image_path(pid)
         tail = exe.split("RadiumWMPF", 1)[-1] if "RadiumWMPF" in exe else exe
         m = re.search(r"(\d+)", tail)
         return int(m.group(1)) if m else 0
@@ -622,12 +1384,16 @@ class Injector(threading.Thread):
 
     def attach(self, pid):
         session = None
+        phase = "version"
+        phase_t = time.perf_counter()
         try:
             version = self.version_for(pid)
+            phase = "attach"
+            phase_t = time.perf_counter()
             session = self.frida.get_local_device().attach(pid)
+            log("timing attach pid=%d ms=%.0f" % (pid, (time.perf_counter() - phase_t) * 1000))
             cfg = self.load_config_for(session, version)
-            with open(os.path.join(ROOT, "frida", "hook_nofilter.js"), "r", encoding="utf-8") as f:
-                source = f.read().replace("@@CONFIG@@", json.dumps(cfg, ensure_ascii=False))
+            source = self._hook_source_text().replace("@@CONFIG@@", json.dumps(cfg, ensure_ascii=False))
             script = session.create_script(source)
             hook_ready = threading.Event()
             hook_state = {"error": None}
@@ -654,10 +1420,16 @@ class Injector(threading.Thread):
                         log("frida:", payload)
 
             script.on("message", on_msg)
+            phase = "script.load"
+            phase_t = time.perf_counter()
             script.load()
+            log("timing script.load pid=%d ms=%.0f" % (pid, (time.perf_counter() - phase_t) * 1000))
+            phase = "hook-ready"
+            phase_t = time.perf_counter()
             deadline = time.time() + 11.0
             while not hook_ready.is_set() and time.time() < deadline and not self.stop_event.is_set():
                 self.stop_event.wait(0.05)
+            log("timing hook-ready pid=%d ms=%.0f" % (pid, (time.perf_counter() - phase_t) * 1000))
             if self.stop_event.is_set():
                 raise RuntimeError("正在退出")
             if not hook_ready.is_set():
@@ -671,6 +1443,10 @@ class Injector(threading.Thread):
             self.emit("inject", "已注入微信进程 PID %d (WMPF %d)" % (pid, version))
             log("attached pid=", pid, "wmpf=", version)
         except Exception as e:
+            log(
+                "timing failed phase=%s pid=%d ms=%.0f"
+                % (phase, pid, (time.perf_counter() - phase_t) * 1000)
+            )
             log("attach failed pid=", pid, e)
             err_text = str(e)
             err_lower = err_text.lower()
@@ -811,9 +1587,21 @@ class App:
             "popcornLimit": self.popcorn_limit, "windows": [],
         }
         self.rate_buttons = {}
-        self._drag_offset = None
+        self._drag_origin = None
+        self._drag_native_sent = False
         self._drag_start_pos = None
         self._limit_drag_start_pos = None
+        self._bridge_start_pending = True
+        self._window_scan_busy = False
+        self._in_tray = False
+        self._tray_seq = 0
+        self._tray_added = False
+        self._tray_hicon = None
+        self._tray_host_lock = threading.Lock()
+        self._hwnd = None
+        self._old_wndproc = None
+        self._wndproc_ref = None
+        self._wm_show_app = 0
         self.profiles_data = load_profiles()
         self.manual_profiles = {}
         self._avatar_fetching = {}
@@ -826,51 +1614,35 @@ class App:
         self.injector = Injector(self.events, self.stop_event)
 
         self.build_ui()
+        self._install_window_hooks()
+        self.injector.start()
+        threading.Thread(target=self._start_bridge_bg, daemon=True).start()
         self.restore_position()
-
-        if not self.bridge.start(
-            init_rate=self.rate,
-            init_loop=self.loop,
-            init_mute=self.mute,
-            init_popcorn_limit=self.popcorn_limit,
-        ):
-            messagebox.showerror("绿泡泡短剧倍速", "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。")
-        else:
-            self._initial_rate_pending = True
-            self._initial_loop_pending = True
-            self._initial_mute_pending = True
-            self._initial_popcorn_limit_pending = True
-            self.apply_saved_rate()
-            self.apply_saved_loop()
-            self.apply_saved_mute()
-            self.apply_saved_popcorn_limit()
-            self.injector.start()
 
         self.hotkeys = HotkeyThread(self.on_hotkey, self.on_hotkey_status)
         self.hotkeys.start()
 
         self.root.after(100, self.poll_events)
         self.root.after(200, self.poll_drama_window)
+        self.root.after(200, self.poll_tray_requests)
         self.root.after(500, self.refresh_status)
+        if is_admin():
+            threading.Thread(target=self._ensure_tray_host, daemon=True).start()
 
     # ---- UI ----
     def build_ui(self):
         r = self.root
-        r.title("绿泡泡短剧倍速")
+        r.title(APP_NAME)
         self._apply_window_icon(r)
         r.configure(bg=COLORS["bg"])
         r.resizable(False, False)
         r.protocol("WM_DELETE_WINDOW", self.on_close)
-        try:
-            r.attributes("-alpha", 0.97)
-        except Exception:
-            pass
         self._win_width = 700
         self._win_height = None
 
         header = tk.Frame(r, bg=COLORS["bg"], height=30)
         header.pack(fill="x", padx=10, pady=(8, 0))
-        title = tk.Label(header, text="绿泡泡短剧倍速", bg=COLORS["bg"], fg=COLORS["text"],
+        title = tk.Label(header, text=APP_NAME, bg=COLORS["bg"], fg=COLORS["text"],
                          font=("Microsoft YaHei UI", 11, "bold"))
         title.pack(side="left")
         self.state_label = tk.Label(header, text="等待短剧窗口…", bg=COLORS["bg"], fg=COLORS["muted"],
@@ -1036,14 +1808,31 @@ class App:
         return "break"
 
     def start_drag(self, event):
-        self._drag_offset = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
+        self._drag_origin = (event.x_root, event.y_root)
+        self._drag_native_sent = False
 
     def on_drag(self, event):
-        if not self._drag_offset:
+        origin = self._drag_origin
+        if not origin or self._drag_native_sent:
             return
-        x = event.x_root - self._drag_offset[0]
-        y = event.y_root - self._drag_offset[1]
-        self.root.geometry("+%d+%d" % (x, y))
+        if (
+            abs(event.x_root - origin[0]) <= DRAG_CLICK_SLOP
+            and abs(event.y_root - origin[1]) <= DRAG_CLICK_SLOP
+        ):
+            return
+        self._drag_native_sent = True
+        self._begin_native_drag()
+
+    def _begin_native_drag(self):
+        hwnd = self._hwnd
+        if not hwnd:
+            return
+        try:
+            user32 = _user32()
+            user32.ReleaseCapture()
+            user32.SendMessageW(int(hwnd), WM_NCLBUTTONDOWN, HTCAPTION, 0)
+        except Exception as e:
+            log("native drag failed:", e)
 
     def _virtual_screen_bounds(self):
         if os.name == "nt":
@@ -1084,7 +1873,15 @@ class App:
 
     def save_position(self):
         try:
-            self.cfg["position"] = [self.root.winfo_x(), self.root.winfo_y()]
+            if self._in_tray:
+                return
+            hwnd = self._hwnd
+            if hwnd and os.name == "nt" and _user32().IsIconic(int(hwnd)):
+                return
+            x, y = int(self.root.winfo_x()), int(self.root.winfo_y())
+            if x <= -10000 or y <= -10000:
+                return
+            self.cfg["position"] = [x, y]
             save_config(self.cfg)
         except Exception as e:
             log("save_position error:", e)
@@ -1228,12 +2025,35 @@ class App:
 
     # ---- status polling ----
     def refresh_status(self):
-        if not self.status_busy and not self._closing:
+        if self._closing:
+            return
+        if self._bridge_start_pending:
+            self.root.after(300, self.refresh_status)
+            return
+        if not self.status_busy:
             self.status_busy = True
             gens = self._current_gens()
             threading.Thread(target=self._refresh_status_bg, args=(gens,), daemon=True).start()
-        if not self._closing:
-            self.root.after(1000, self.refresh_status)
+        self.root.after(1000, self.refresh_status)
+
+    def _start_bridge_bg(self):
+        ok = False
+        started = time.perf_counter()
+        try:
+            ok = bool(self.bridge.start(
+                init_rate=self.rate,
+                init_loop=self.loop,
+                init_mute=self.mute,
+                init_popcorn_limit=self.popcorn_limit,
+            ))
+        except Exception as e:
+            log("bridge start error:", e)
+            ok = False
+        log("timing bridge.start ms=%.0f ok=%s" % ((time.perf_counter() - started) * 1000, ok))
+        if self._closing:
+            self.bridge.stop()
+            return
+        self.events.put(("bridge_ready", ok))
 
     def _refresh_status_bg(self, gens):
         try:
@@ -1248,7 +2068,39 @@ class App:
         try:
             while True:
                 kind, data = self.events.get_nowait()
-                if kind == "initial_rate_done":
+                if kind == "hide_to_tray":
+                    self.hide_to_tray()
+                elif kind == "restore_from_tray":
+                    self.restore_from_tray()
+                elif kind == "show_tray_menu":
+                    self._show_tray_menu()
+                elif kind == "bridge_ready":
+                    self._bridge_start_pending = False
+                    if self._closing:
+                        pass
+                    elif not data:
+                        self._bridge_down = True
+                        self.state_label.configure(text="后台服务未运行", fg="#ff8a80")
+                        self.detail_label.configure(text="请确认已安装 Node.js，并查看 logs/bridge.log", fg=COLORS["muted"])
+                        self.update_status_line()
+                        if not self._closing:
+                            messagebox.showerror(
+                                APP_NAME,
+                                "后台服务启动失败。\n请确认已安装 Node.js，并查看 logs/bridge.log。",
+                            )
+                    else:
+                        self._bridge_down = False
+                        self._initial_rate_pending = True
+                        self._initial_loop_pending = True
+                        self._initial_mute_pending = True
+                        self._initial_popcorn_limit_pending = True
+                        self.apply_saved_rate()
+                        self.apply_saved_loop()
+                        self.apply_saved_mute()
+                        self.apply_saved_popcorn_limit()
+                elif kind == "drama_windows":
+                    self._apply_drama_windows(data)
+                elif kind == "initial_rate_done":
                     self._initial_rate_pending = False
                 elif kind == "initial_loop_done":
                     self._initial_loop_pending = False
@@ -1318,11 +2170,32 @@ class App:
                     self.update_status_line()
         except queue.Empty:
             pass
+        except Exception as e:
+            log("poll_events error:", e)
         if not self._closing:
-            self.root.after(100, self.poll_events)
+            self.root.after(50, self.poll_events)
 
     def poll_drama_window(self):
-        fg_rects, bg_count = inspect_drama_windows()
+        if not self._window_scan_busy and not self._closing:
+            self._window_scan_busy = True
+            threading.Thread(target=self._scan_drama_windows_bg, daemon=True).start()
+        if not self._closing:
+            self.root.after(800, self.poll_drama_window)
+
+    def _scan_drama_windows_bg(self):
+        try:
+            fg_rects, bg_count = inspect_drama_windows()
+            self.events.put(("drama_windows", (fg_rects, bg_count)))
+        except Exception as e:
+            log("scan drama windows failed:", e)
+            self.events.put(("drama_windows", ([], 0)))
+        finally:
+            self._window_scan_busy = False
+
+    def _apply_drama_windows(self, data):
+        if self._closing or not data:
+            return
+        fg_rects, bg_count = data
         fg_count = len(fg_rects)
         open_now = (fg_count + bg_count) > 0
         now = time.monotonic()
@@ -1344,8 +2217,6 @@ class App:
             if time.monotonic() >= self._notice_until:
                 fg = "#ffd166" if self._restart_needed else COLORS["muted"]
                 self.detail_label.configure(text=self._waiting_detail(), fg=fg)
-        if not self._closing:
-            self.root.after(800, self.poll_drama_window)
 
     def _restart_decision(self):
         if self.last_status.get("connected"):
@@ -1578,7 +2449,7 @@ class App:
         self._limit_drag_start_pos = None
         if not start:
             return
-        if abs(event.x_root - start[0]) <= 4 and abs(event.y_root - start[1]) <= 4:
+        if abs(event.x_root - start[0]) <= DRAG_CLICK_SLOP and abs(event.y_root - start[1]) <= DRAG_CLICK_SLOP:
             self._open_popcorn_limit_dialog()
 
     def _on_slot_press(self, event):
@@ -1590,7 +2461,7 @@ class App:
         self._drag_start_pos = None
         if not start:
             return
-        if abs(event.x_root - start[0]) <= 4 and abs(event.y_root - start[1]) <= 4:
+        if abs(event.x_root - start[0]) <= DRAG_CLICK_SLOP and abs(event.y_root - start[1]) <= DRAG_CLICK_SLOP:
             self._open_window_profile_dialog(idx)
 
     def _fit_window_height(self):
@@ -1894,10 +2765,274 @@ class App:
         entry.bind("<KP_Enter>", apply_custom)
         dlg.bind("<Escape>", lambda e: self._close_profile_dialog())
 
+    def _toplevel_hwnd(self):
+        user32 = _user32()
+        hwnd = int(self.root.winfo_id())
+        root = user32.GetAncestor(hwnd, GA_ROOT)
+        return int(root or hwnd)
+
+    def _install_window_hooks(self):
+        if os.name != "nt":
+            return
+        try:
+            user32 = _user32()
+            self._hwnd = self._toplevel_hwnd()
+            self._wm_show_app = int(user32.RegisterWindowMessageW(_WM_SHOW_APP_NAME) or 0)
+            self._wndproc_ref = _WNDPROC(self._wndproc)
+            old = user32.GetWindowLongPtrW(self._hwnd, GWLP_WNDPROC)
+            if not old:
+                log("window proc missing hwnd=", self._hwnd)
+                self._hwnd = None
+                return
+            self._old_wndproc = old
+            user32.SetWindowLongPtrW(
+                self._hwnd, GWLP_WNDPROC, ctypes.cast(self._wndproc_ref, ctypes.c_void_p),
+            )
+            _allow_lower_privilege_messages(self._hwnd)
+            inner = int(self.root.winfo_id())
+            if inner and inner != int(self._hwnd):
+                _allow_lower_privilege_messages(inner)
+        except Exception as e:
+            log("install window hooks failed:", e)
+            self._old_wndproc = None
+            self._hwnd = None
+
+    def _uninstall_window_hooks(self):
+        old = self._old_wndproc
+        hwnd = self._hwnd
+        self._old_wndproc = None
+        if not old or not hwnd:
+            return
+        try:
+            _user32().SetWindowLongPtrW(int(hwnd), GWLP_WNDPROC, old)
+        except Exception as e:
+            log("uninstall window hooks failed:", e)
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        # Never call Tkinter/Tcl APIs (like root.after) inside a WINFUNCTYPE WndProc:
+        # doing so inside Tcl_DoOneEvent clears _tkinter's tcl_tstate and aborts the process.
+        try:
+            if msg == WM_SYSCOMMAND and (int(wparam) & 0xFFF0) == SC_MINIMIZE:
+                self.events.put(("hide_to_tray", None))
+                return 0
+            if msg == WM_TRAY:
+                lp = int(lparam) & 0xFFFF
+                if lp in (WM_LBUTTONUP, WM_LBUTTONDBLCLK):
+                    self.events.put(("restore_from_tray", None))
+                    return 0
+                if lp == WM_RBUTTONUP:
+                    self.events.put(("show_tray_menu", None))
+                    return 0
+            if self._wm_show_app and msg == self._wm_show_app:
+                self.events.put(("restore_from_tray", None))
+                return 0
+        except Exception as e:
+            log("wndproc error:", e)
+        old = self._old_wndproc
+        if not old:
+            return 0
+        return _user32().CallWindowProcW(old, hwnd, msg, wparam, lparam)
+
+    def _ensure_tray_host(self):
+        with self._tray_host_lock:
+            if _find_tray_host():
+                return True
+            if not _spawn_medium_process("--tray-host"):
+                return False
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if _find_tray_host():
+                    log("tray host ready")
+                    return True
+                time.sleep(0.05)
+            log("tray host did not appear")
+            return False
+
+    def hide_to_tray(self, attempt=0, seq=None):
+        if self._closing or self._in_tray:
+            return
+        if attempt == 0:
+            self._tray_seq += 1
+            seq = self._tray_seq
+        elif seq != self._tray_seq:
+            return
+        if is_admin():
+            if not _find_tray_host():
+                if attempt == 0:
+                    threading.Thread(target=self._ensure_tray_host, daemon=True).start()
+                if attempt < 25:
+                    self.root.after(200, lambda n=attempt + 1, s=seq: self.hide_to_tray(n, s))
+                    return
+                log("tray host unavailable")
+                try:
+                    self.root.iconify()
+                except Exception:
+                    pass
+                return
+            if not _post_tray_host("show") or not _wait_tray_visible():
+                log("tray icon was not shown")
+                _post_tray_host("hide")
+                try:
+                    self.root.iconify()
+                except Exception:
+                    pass
+                return
+            self._in_tray = True
+            try:
+                self.root.withdraw()
+            except Exception as e:
+                log("withdraw failed:", e)
+                self._in_tray = False
+                _post_tray_host("hide")
+            return
+        try:
+            self._ensure_tray_icon()
+        except Exception as e:
+            log("hide to tray failed:", e)
+            return
+        self._in_tray = True
+        try:
+            self.root.withdraw()
+        except Exception as e:
+            log("withdraw failed:", e)
+            self._in_tray = False
+            self._remove_tray_icon()
+
+    def poll_tray_requests(self):
+        if self._closing:
+            return
+        try:
+            if _consume_tray_request(_TRAY_REQUEST_EXIT):
+                log("tray exit request")
+                self.on_close()
+                return
+            if _consume_tray_request(_TRAY_REQUEST_SHOW):
+                log("tray show request")
+                self.restore_from_tray()
+        except Exception as e:
+            log("tray request poll failed:", e)
+        if not self._closing:
+            self.root.after(200, self.poll_tray_requests)
+
+    def _ensure_on_screen(self):
+        try:
+            self.root.update_idletasks()
+            x, y = int(self.root.winfo_x()), int(self.root.winfo_y())
+            vx1, vy1, vx2, vy2 = self._virtual_screen_bounds()
+            w = max(1, int(self.root.winfo_width() or getattr(self, "_win_width", 700)))
+            h = max(1, int(self.root.winfo_height() or getattr(self, "_win_height", None) or 160))
+            if x < vx1 - 50 or x > vx2 - 50 or y < vy1 - 20 or y > vy2 - 50:
+                nx = max(vx1, min(vx2 - w, vx2 - w - 40))
+                ny = max(vy1 + 20, min(vy2 - h, 80))
+                self.root.geometry("+%d+%d" % (nx, ny))
+        except Exception:
+            pass
+
+    def restore_from_tray(self):
+        if self._closing:
+            return
+        was_in_tray = self._in_tray
+        self._tray_seq += 1
+        self._in_tray = False
+        _consume_tray_request(_TRAY_REQUEST_SHOW)
+        _post_tray_host("hide")
+        try:
+            self.root.deiconify()
+            self._ensure_on_screen()
+            self.root.lift()
+            try:
+                self.root.focus_force()
+            except Exception:
+                pass
+            hwnd = self._hwnd or self._toplevel_hwnd()
+            _bring_to_front(hwnd)
+            if was_in_tray:
+                log("restored from tray")
+        except Exception as e:
+            log("restore from tray failed:", e)
+        self._remove_tray_icon()
+
+    def _ensure_tray_icon(self):
+        if self._tray_added or not self._hwnd:
+            return
+        import win32con
+        import win32gui
+        hicon = None
+        owned = False
+        if os.path.exists(ICO_PATH):
+            hicon = win32gui.LoadImage(
+                0, ICO_PATH, win32con.IMAGE_ICON, 0, 0,
+                win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
+            )
+            owned = bool(hicon)
+        if not hicon:
+            hicon = win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+            owned = False
+        flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
+        nid = (int(self._hwnd), 1, flags, WM_TRAY, hicon, APP_NAME)
+        try:
+            # Success returns None. Failure raises.
+            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        except Exception:
+            if owned and hicon:
+                try:
+                    win32gui.DestroyIcon(hicon)
+                except Exception:
+                    pass
+            raise
+        self._tray_hicon = hicon if owned else None
+        self._tray_added = True
+
+    def _remove_tray_icon(self):
+        if not self._tray_added:
+            return
+        try:
+            import win32gui
+            win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (int(self._hwnd), 1))
+        except Exception as e:
+            log("remove tray icon failed:", e)
+        if self._tray_hicon:
+            try:
+                import win32gui
+                win32gui.DestroyIcon(self._tray_hicon)
+            except Exception:
+                pass
+            self._tray_hicon = None
+        self._tray_added = False
+
+    def _show_tray_menu(self):
+        if self._closing or not self._hwnd:
+            return
+        import win32con
+        import win32gui
+        menu = win32gui.CreatePopupMenu()
+        cmd = 0
+        try:
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 1, "显示")
+            win32gui.AppendMenu(menu, win32con.MF_STRING, 2, "退出")
+            pos = win32gui.GetCursorPos()
+            _user32().SetForegroundWindow(int(self._hwnd))
+            cmd = win32gui.TrackPopupMenu(
+                menu,
+                win32con.TPM_LEFTALIGN | win32con.TPM_BOTTOMALIGN | win32con.TPM_RETURNCMD | win32con.TPM_RIGHTBUTTON,
+                pos[0], pos[1], 0, int(self._hwnd), None,
+            ) or 0
+            _user32().PostMessageW(int(self._hwnd), win32con.WM_NULL, 0, 0)
+        finally:
+            win32gui.DestroyMenu(menu)
+        if cmd == 1:
+            self.restore_from_tray()
+        elif cmd == 2:
+            self.on_close()
+
     def on_close(self):
         if self._closing:
             return
         self._closing = True
+        self._in_tray = False
+        _post_tray_host("exit")
+        self._remove_tray_icon()
+        self._uninstall_window_hooks()
         self._close_limit_dialog()
         self._close_profile_dialog()
         self.save_position()
@@ -1949,7 +3084,7 @@ def inspect_drama_windows():
             if not win32gui.IsWindowVisible(hwnd):
                 return
             title = win32gui.GetWindowText(hwnd)
-            if "绿泡泡短剧" not in title or "倍速" in title:
+            if "绿泡泡短剧" not in title or "倍速" in title or "助手" in title:
                 return
             if win32process is not None and psutil is not None:
                 try:
@@ -1997,16 +3132,27 @@ def _ensure_single_instance():
         return True
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         kernel32.CloseHandle(handle)
-        try:
-            hwnd = ctypes.windll.user32.FindWindowW(None, "绿泡泡短剧倍速")
-            if hwnd:
-                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                ctypes.windll.user32.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
+        _activate_existing_instance()
         return False
     _instance_mutex = handle
     return True
+
+
+def _activate_existing_instance():
+    if os.name != "nt":
+        return
+    try:
+        user32 = _user32()
+        hwnd = _find_main_window(user32)
+        if not hwnd:
+            return
+        msg = user32.RegisterWindowMessageW(_WM_SHOW_APP_NAME)
+        if msg:
+            user32.PostMessageW(hwnd, msg, 0, 0)
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(hwnd)
+    except Exception as e:
+        log("activate existing instance failed:", e)
 
 
 def _set_windows_app_id():
@@ -2018,18 +3164,178 @@ def _set_windows_app_id():
         pass
 
 
+def _align4(value):
+    return (value + 3) & ~3
+
+
+def _parse_version_block(data, off):
+    start = off
+    w_length, w_value_length, w_type = struct.unpack_from("<HHH", data, off)
+    pos = off + 6
+    key_start = pos
+    while data[pos:pos + 2] != b"\x00\x00":
+        pos += 2
+    key = data[key_start:pos].decode("utf-16le")
+    pos = _align4(pos + 2)
+    nbytes = w_value_length * 2 if w_type == 1 else w_value_length
+    value = data[pos:pos + nbytes]
+    pos += nbytes
+    children = []
+    end = start + w_length
+    while True:
+        nxt = _align4(pos)
+        if nxt >= end:
+            break
+        child, pos = _parse_version_block(data, nxt)
+        children.append(child)
+    return {"key": key, "type": w_type, "value": value, "children": children}, end
+
+
+def _emit_version_block(node):
+    key_b = node["key"].encode("utf-16le") + b"\x00\x00"
+    value = node["value"]
+    head_len = 6 + len(key_b)
+    pad1 = _align4(head_len) - head_len
+    pos = head_len + pad1 + len(value)
+    chunks = []
+    for child in node["children"]:
+        blob = _emit_version_block(child)
+        pad = _align4(pos) - pos
+        chunks.append(b"\x00" * pad + blob)
+        pos += pad + len(blob)
+    w_value_length = (len(value) // 2) if node["type"] == 1 else len(value)
+    header = struct.pack("<HHH", pos, w_value_length, node["type"]) + key_b
+    return header + (b"\x00" * pad1) + value + b"".join(chunks)
+
+
+def _set_version_strings(node, mapping):
+    if node["type"] == 1 and node["key"] in mapping:
+        node["value"] = mapping[node["key"]].encode("utf-16le") + b"\x00\x00"
+    for child in node["children"]:
+        _set_version_strings(child, mapping)
+
+
+def _read_ico(path):
+    data = open(path, "rb").read()
+    _reserved, _kind, count = struct.unpack_from("<HHH", data, 0)
+    images = []
+    group = struct.pack("<HHH", 0, 1, count)
+    for i in range(count):
+        width, height, colors, reserved, planes, bitcount, nbytes, image_off = struct.unpack_from(
+            "<BBBBHHII", data, 6 + i * 16
+        )
+        images.append(data[image_off:image_off + nbytes])
+        group += struct.pack("<BBBBHHIH", width, height, colors, reserved, planes, bitcount, nbytes, i + 1)
+    return images, group
+
+
+def _branded_exe_path(_pythonw_path=None):
+    return os.path.join(ROOT, APP_NAME + ".exe")
+
+
+def _prepare_branded_exe(pythonw_path):
+    """Copy pythonw.exe and give it this app's name and icon for Task Manager."""
+    import win32api
+    src = pythonw_path
+    if src.lower().endswith("python.exe"):
+        sibling = os.path.join(os.path.dirname(src), "pythonw.exe")
+        if os.path.exists(sibling):
+            src = sibling
+    dest = _branded_exe_path(src)
+    ico_mtime = os.path.getmtime(ICO_PATH) if os.path.exists(ICO_PATH) else 0
+    src_mtime = os.path.getmtime(src)
+    if os.path.exists(dest) and os.path.getmtime(dest) >= max(src_mtime, ico_mtime):
+        return dest
+    tmp = dest + ".new"
+    shutil.copy2(src, tmp)
+    try:
+        hsrc = win32api.LoadLibraryEx(src, 0, 0x2)
+        try:
+            old_icons = list(win32api.EnumResourceNames(hsrc, 3))
+            version = win32api.LoadResource(hsrc, 16, 1, 1033)
+        finally:
+            win32api.FreeLibrary(hsrc)
+        tree, _end = _parse_version_block(version, 0)
+        _set_version_strings(tree, {
+            "FileDescription": APP_NAME,
+            "ProductName": APP_NAME,
+            "InternalName": APP_NAME,
+            "OriginalFilename": APP_NAME + ".exe",
+        })
+        version_blob = _emit_version_block(tree)
+        images, group = _read_ico(ICO_PATH)
+        handle = win32api.BeginUpdateResource(tmp, 0)
+        try:
+            for name in old_icons:
+                win32api.UpdateResource(handle, 3, name, None, 1033)
+            win32api.UpdateResource(handle, 14, 1, None, 1033)
+            for index, image in enumerate(images, 1):
+                win32api.UpdateResource(handle, 3, index, image, 1033)
+            win32api.UpdateResource(handle, 14, 1, group, 1033)
+            win32api.UpdateResource(handle, 16, 1, version_blob, 1033)
+        finally:
+            win32api.EndUpdateResource(handle, 0)
+        os.replace(tmp, dest)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        raise
+    log("branded exe ready:", dest)
+    return dest
+
+
+def _relaunch_branded():
+    if os.path.basename(sys.executable) == APP_NAME + ".exe":
+        return False
+    if sys.executable.lower().endswith("python.exe"):
+        return False
+    try:
+        dest = _prepare_branded_exe(sys.executable)
+    except Exception as e:
+        log("brand exe failed:", e)
+        return False
+    if not dest or not os.path.exists(dest):
+        return False
+    script = os.path.abspath(__file__)
+    subprocess.Popen([dest, script] + sys.argv[1:], cwd=ROOT)
+    return True
+
+
 def main():
+    if "--tray-host" in sys.argv[1:]:
+        raise SystemExit(_tray_host_main())
+    if _relaunch_branded():
+        return
     if "--check-elevation" in sys.argv[1:]:
         raise SystemExit(2 if needs_elevation_for_wechat() else 0)
+    if needs_elevation_for_wechat():
+        log("wechat requires elevation")
+        if not _relaunch_elevated():
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None, "未获得管理员权限，已取消启动。", APP_NAME, 0x10,
+                )
+            except Exception:
+                pass
+        return
     if not _ensure_single_instance():
         return
     _set_windows_app_id()
     root = tk.Tk()
     app = App(root)
     try:
+        root.deiconify()
         root.mainloop()
     finally:
         app.stop_event.set()
+        try:
+            _post_tray_host("exit")
+            app._remove_tray_icon()
+        except Exception:
+            pass
         try:
             app.bridge.stop()
         except Exception:
