@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 13;
+const BRIDGE_VERSION = 14;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -100,6 +100,7 @@ class MiniappConnection {
     this.lastFullScan = 0;
     this.lastSeen = Date.now();
     this.ready = false;
+    this.lastLoggedPlaying = null;
   }
 
   sendCdp(method, params, timeoutMs = 2500) {
@@ -269,14 +270,15 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     var NATIVE_MIN = 0.0625;
     var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = {
       rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0,
-      hiddenAt: 0, onVisChange: null, timer: null, vids: new WeakMap()
+      hiddenAt: 0, onVisChange: null, timer: null, vids: new WeakMap(),
+      bgResumeEvents: 0, bgPlayingSession: false
     });
     S.rate = R;
     S.loop = L;
     S.mute = M;
     S.forcePause = FP;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 9) {
+    if (S.ver !== 10) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
       if (S.onVisChange && typeof document !== 'undefined') {
@@ -284,7 +286,8 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       S.onVisChange = null;
       S.lastResumeToken = 0;
-      S.ver = 9;
+      S.bgResumeEvents = 0;
+      S.ver = 10;
     }
     if (!S.onVisChange && typeof document !== 'undefined') {
       S.hiddenAt = document.hidden ? Date.now() : 0;
@@ -295,12 +298,18 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
           var active = findActiveVideo(list);
           if (active) {
             var ast = S.vids.get(active);
-            if (ast && !S.forcePause && !ast.slowActive && !active.ended) {
-              if (!active.paused) {
+            if (ast && !S.forcePause && !ast.slowActive && (!active.ended || S.loop)) {
+              if (!active.paused && !active.ended) {
+                ast.userPaused = false;
+                ast.shouldPlay = true;
                 ast.bgAutoResumes = 0;
-              } else if (ast.lastPauseAt && (S.hiddenAt - ast.lastPauseAt) <= 300) {
+                S.bgPlayingSession = true;
+              } else if (ast.lastPauseAt && (S.hiddenAt - ast.lastPauseAt) <= 600) {
+                ast.userPaused = false;
+                ast.shouldPlay = true;
                 ast.bgAutoResumes = 0;
-                scheduleBgResume(active, ast);
+                S.bgPlayingSession = true;
+                scheduleBgResume(active, ast, !!S.loop);
               }
             }
           }
@@ -327,35 +336,60 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     }
     function patchBackgroundPlay(v) {
       var wxv = getWxVideo(v);
-      if (!wxv || wxv.__gbBgPatched) return;
-      wxv.__gbBgPatched = true;
+      if (!wxv || wxv.__gbBgPatched === 10) return;
+      wxv.__gbBgPatched = 10;
       try { wxv.autoPauseIfOpenNative = false; } catch (e) {}
-      try { wxv.__onAppHide = function () {}; } catch (e) {}
-      if (wxv._onAppHide && typeof wx !== 'undefined' && typeof wx.offAppEnterBackground === 'function') {
-        try { wx.offAppEnterBackground(wxv._onAppHide); } catch (e) {}
+      try { wxv.autoPauseIfNavigate = false; } catch (e) {}
+      if (typeof wx !== 'undefined' && typeof wx.offAppEnterBackground === 'function') {
+        if (wxv._onAppHide) {
+          try { wx.offAppEnterBackground(wxv._onAppHide); } catch (e) {}
+        }
+        if (wxv.__onAppHide) {
+          try { wx.offAppEnterBackground(wxv.__onAppHide); } catch (e) {}
+        }
       }
+      try { wxv.__onAppHide = function () {}; } catch (e) {}
+      try { wxv._onAppHide = function () {}; } catch (e) {}
     }
     function tryPlayElement(v) {
       var wxv = getWxVideo(v);
       if (wxv && typeof wxv.play === 'function') {
-        try { wxv.play(); return; } catch (e) {}
+        try { wxv.play(); } catch (e) {}
       }
-      try {
-        var p = v.play();
-        if (p && p.catch) p.catch(function(){});
-      } catch (e) {}
+      if (v.paused) {
+        try {
+          var p = v.play();
+          if (p && p.catch) p.catch(function(){});
+        } catch (e) {}
+      }
     }
-    function scheduleBgResume(v, st) {
-      if (!v || !st || S.forcePause || st.slowActive || v.ended) return;
+    function scheduleBgResume(v, st, allowEnded) {
+      if (!v || !st || S.forcePause || st.slowActive || st.userPaused) return;
+      if (v.ended) {
+        if (!allowEnded && !S.loop) return;
+        try { v.currentTime = 0; } catch (e) {}
+      }
       var active = findActiveVideo(document.querySelectorAll('video'));
-      if (active && active !== v) return;
-      if ((st.bgAutoResumes || 0) >= 4) return;
-      st.bgAutoResumes = (st.bgAutoResumes || 0) + 1;
+      if (active && active !== v && !active.paused && !active.ended) return;
       if (st.bgResumeTimer) return;
+      var now = Date.now();
+      if ((st.bgAutoResumes || 0) >= 5) {
+        if (now - (st.lastBgRetryAt || 0) < 1200) return;
+      } else {
+        st.bgAutoResumes = (st.bgAutoResumes || 0) + 1;
+      }
+      st.lastBgRetryAt = now;
+      S.bgResumeEvents = (S.bgResumeEvents || 0) + 1;
       tryPlayElement(v);
       st.bgResumeTimer = setTimeout(function () {
         st.bgResumeTimer = null;
-        if (!S.forcePause && !st.slowActive && !v.ended && v.paused) {
+        if (S.forcePause || st.slowActive || st.userPaused) return;
+        if (v.ended) {
+          if (!allowEnded && !S.loop) return;
+          try { v.currentTime = 0; } catch (e) {}
+        }
+        if (v.paused) {
+          st.lastBgRetryAt = Date.now();
           tryPlayElement(v);
         }
       }, 150);
@@ -377,7 +411,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       st.ignorePause = 0;
       var resume = wasActive && !!st.wasPlaying && !v.ended && !S.forcePause;
       st.wasPlaying = false;
-      if (resume) { try { var p = v.play(); if (p && p.catch) p.catch(function(){}); } catch (e) {} }
+      if (resume) resumeVideo(v, st);
     }
     function pauseNative(v, st) {
       if (!v.paused) {
@@ -484,10 +518,9 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
             v.currentTime = 0;
             if (typeof document !== 'undefined' && document.hidden) {
               st.bgAutoResumes = 0;
-              scheduleBgResume(v, st);
+              scheduleBgResume(v, st, true);
             } else {
-              var p = v.play();
-              if (p && p.catch) p.catch(function(){});
+              tryPlayElement(v);
             }
           } catch (e) {}
         };
@@ -542,13 +575,27 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
         st.onBgPauseGuard = function () {
           if (st.slowActive || st.ignorePause > 0) return;
           st.lastPauseAt = Date.now();
-          if (S.forcePause || v.ended) return;
-          if (typeof document !== 'undefined' && document.hidden && S.hiddenAt) {
-            scheduleBgResume(v, st);
+          if (S.forcePause) return;
+          if (v.ended) {
+            if (!S.loop) st.shouldPlay = false;
+            return;
+          }
+          var isHidden = typeof document !== 'undefined' && !!document.hidden;
+          if (isHidden) {
+            st.userPaused = false;
+            if (st.shouldPlay) scheduleBgResume(v, st, false);
+          } else {
+            st.userPaused = true;
+            st.shouldPlay = false;
+            S.bgPlayingSession = false;
           }
         };
         st.onBgPlayReset = function () {
           st.lastPauseAt = 0;
+          st.lastPlayStartedAt = Date.now();
+          st.userPaused = false;
+          st.shouldPlay = true;
+          S.bgPlayingSession = true;
           if (typeof document === 'undefined' || !document.hidden) st.bgAutoResumes = 0;
         };
         v.addEventListener('pause', st.onBgPauseGuard);
@@ -599,19 +646,54 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     }
     function applyVideo(v, target, loopOn, muteOn, pauseOn) {
       var st = S.vids.get(v);
+      var prevWasPlaying = false;
+      if (st && st.ver !== 10) {
+        prevWasPlaying = !!(st.slowActive && st.wasPlaying);
+        clearRamp(st);
+        if (st.bgResumeTimer) { clearTimeout(st.bgResumeTimer); st.bgResumeTimer = null; }
+        if (st.timer) { clearInterval(st.timer); st.timer = null; }
+        if (st.onSeeking) { v.removeEventListener('seeking', st.onSeeking); v.removeEventListener('seeked', st.onSeeking); }
+        if (st.onPlay) v.removeEventListener('play', st.onPlay);
+        if (st.onPause) v.removeEventListener('pause', st.onPause);
+        if (st.onLoadStart) v.removeEventListener('loadstart', st.onLoadStart);
+        if (st.onEnded) v.removeEventListener('ended', st.onEnded);
+        if (st.onEndedCapture) v.removeEventListener('ended', st.onEndedCapture, true);
+        if (st.onMuteGuard) {
+          v.removeEventListener('volumechange', st.onMuteGuard);
+          v.removeEventListener('play', st.onMuteGuard);
+          v.removeEventListener('loadstart', st.onMuteGuard);
+        }
+        if (st.onPauseGuard) v.removeEventListener('play', st.onPauseGuard);
+        if (st.onBgPauseGuard) v.removeEventListener('pause', st.onBgPauseGuard);
+        if (st.onBgPlayReset) v.removeEventListener('play', st.onBgPlayReset);
+        st = null;
+      }
       if (!st) {
+        var initPlaying = (!v.paused && !v.ended) || prevWasPlaying;
+        var initHiddenPlaying = typeof document !== 'undefined' && !!document.hidden && !v.ended &&
+          (v.currentTime > 0 || !!S.bgPlayingSession);
+        if (initPlaying) S.bgPlayingSession = true;
         st = {
-          timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
+          ver: 10, timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
           onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
           onMuteGuard: null, muteManaged: false, onPauseGuard: null,
           onBgPauseGuard: null, onBgPlayReset: null, lastPauseAt: 0,
+          lastPlayStartedAt: initPlaying ? Date.now() : 0, lastBgRetryAt: 0,
+          shouldPlay: initPlaying || initHiddenPlaying, userPaused: false,
           bgAutoResumes: 0, bgResumeTimer: null, rampTimer: null,
           rampTarget: null, lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
         };
         S.vids.set(v, st);
       }
       st.target = target;
+      if (!v.paused && !v.ended) {
+        st.userPaused = false;
+        st.shouldPlay = true;
+        S.bgPlayingSession = true;
+        if (!st.lastPlayStartedAt) st.lastPlayStartedAt = Date.now();
+        if (Date.now() - st.lastPlayStartedAt >= 2000) st.bgAutoResumes = 0;
+      }
       patchBackgroundPlay(v);
       applyLoop(v, st, loopOn);
       applyMute(v, st, muteOn);
@@ -694,21 +776,34 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       if (best && bestArea > 0) return best;
       for (var j = 0; j < list.length; j++) {
-        if (list[j].currentTime > 0 && !list[j].ended) return list[j];
+        if (!list[j].paused && !list[j].ended) return list[j];
+      }
+      for (var k = 0; k < list.length; k++) {
+        if (list[k].currentTime > 0 && !list[k].ended) return list[k];
+      }
+      for (var m = 0; m < list.length; m++) {
+        var mst = S.vids.get(list[m]);
+        if (mst && mst.shouldPlay && !mst.userPaused) return list[m];
       }
       return list[0];
     }
     function resumeVideo(v, st) {
       if (!v) return;
+      S.bgPlayingSession = true;
+      if (st) {
+        st.userPaused = false;
+        st.shouldPlay = true;
+        st.bgAutoResumes = 0;
+      }
       if (st && st.slowActive) {
         st.wasPlaying = true;
         st.last = Date.now();
         return;
       }
-      try { if (v.ended) v.currentTime = 0; } catch (e) {}
+      var wasEnded = !!v.ended;
+      try { if (wasEnded) v.currentTime = 0; } catch (e) {}
       if (st && typeof document !== 'undefined' && document.hidden) {
-        st.bgAutoResumes = 0;
-        scheduleBgResume(v, st);
+        scheduleBgResume(v, st, wasEnded);
         return;
       }
       tryPlayElement(v);
@@ -808,16 +903,25 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       return null;
     }
-    function apply(target, loopOn, muteOn, pauseOn, resumeToken) {
-      if (typeof document === 'undefined') return { videos: -1, playing: 0, popcorn: null, profile: null };
+    function apply(target, loopOn, muteOn, pauseOn, resumeToken, fromTimer) {
+      if (typeof document === 'undefined') return { videos: -1, playing: 0, popcorn: null, profile: null, hidden: null, bgResumed: 0 };
       S.forcePause = !!pauseOn;
       var doResume = (!S.forcePause && resumeToken > 0 && S.lastResumeToken !== resumeToken);
       if (doResume) S.lastResumeToken = resumeToken;
       var list = document.querySelectorAll('video');
       for (var i = 0; i < list.length; i++) applyVideo(list[i], target, loopOn, muteOn, S.forcePause);
+      var active = findActiveVideo(list);
       if (doResume) {
-        var active = findActiveVideo(list);
         if (active) resumeVideo(active, S.vids.get(active));
+      } else if (!S.forcePause && document.hidden && active) {
+        var ast = S.vids.get(active);
+        if (ast && !ast.slowActive && !ast.userPaused && ast.shouldPlay) {
+          if (active.paused || (active.ended && S.loop)) {
+            if (Date.now() - (ast.lastBgRetryAt || 0) >= 1000) {
+              scheduleBgResume(active, ast, !!S.loop);
+            }
+          }
+        }
       }
       var playingCount = 0;
       for (var k = 0; k < list.length; k++) {
@@ -829,12 +933,24 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
           playingCount++;
         }
       }
-      return { videos: list.length, playing: playingCount, popcorn: readPopcorn(), profile: readUserProfile() };
+      var bgResumed = 0;
+      if (!fromTimer) {
+        bgResumed = S.bgResumeEvents || 0;
+        S.bgResumeEvents = 0;
+      }
+      return {
+        videos: list.length,
+        playing: playingCount,
+        popcorn: readPopcorn(),
+        profile: readUserProfile(),
+        hidden: !!document.hidden,
+        bgResumed: bgResumed
+      };
     }
     if (!S.timer) {
-      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute, S.forcePause, 0); }, 800);
+      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute, S.forcePause, 0, true); }, 800);
     }
-    return apply(R, L, M, FP, RT);
+    return apply(R, L, M, FP, RT, false);
   })()`;
 }
 
@@ -920,20 +1036,26 @@ async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
       conn.videoCtx.delete(contextId);
       conn.popcornCtx.delete(contextId);
       conn.knownCtx.delete(contextId);
-      return { ok: false, missing: true, count: 0, playing: 0, popcorn: null, profile: null };
+      return { ok: false, missing: true, count: 0, playing: 0, popcorn: null, profile: null, hidden: null, bgResumed: 0 };
     }
-    return { ok: false, missing: false, count: 0, playing: 0, popcorn: null, profile: null };
+    return { ok: false, missing: false, count: 0, playing: 0, popcorn: null, profile: null, hidden: null, bgResumed: 0 };
   }
   conn.knownCtx.add(contextId);
   let count = 0;
   let playing = 0;
   let popcorn = null;
   let profile = null;
+  let hidden = null;
+  let bgResumed = 0;
   if (typeof r.value === 'number') {
     count = r.value;
   } else if (r.value && typeof r.value === 'object') {
     count = typeof r.value.videos === 'number' ? r.value.videos : 0;
     playing = typeof r.value.playing === 'number' ? r.value.playing : 0;
+    if (typeof r.value.hidden === 'boolean') hidden = r.value.hidden;
+    if (typeof r.value.bgResumed === 'number' && Number.isFinite(r.value.bgResumed)) {
+      bgResumed = Math.max(0, Math.floor(r.value.bgResumed));
+    }
     if (r.value.popcorn && typeof r.value.popcorn.score === 'number' && Number.isFinite(r.value.popcorn.score)) {
       popcorn = {
         score: Math.floor(r.value.popcorn.score),
@@ -949,7 +1071,7 @@ async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
   if (count > 0) conn.videoCtx.add(contextId);
   if (popcorn !== null) conn.popcornCtx.add(contextId);
   else conn.popcornCtx.delete(contextId);
-  return { ok: true, missing: false, count, playing, popcorn, profile };
+  return { ok: true, missing: false, count, playing, popcorn, profile, hidden, bgResumed };
 }
 
 let activeTick = null;
@@ -994,9 +1116,13 @@ async function runTick(force = false) {
     let bestPopcorn = null;
     let bestPopcornHasVideo = false;
     let foundProfile = null;
+    let videoHidden = null;
+    let bgResumedTotal = 0;
     const absorbPopcorn = (r) => {
       if (!r || !r.ok) return;
       if (r.profile && !foundProfile) foundProfile = r.profile;
+      if (r.count > 0 && r.hidden !== null) videoHidden = r.hidden;
+      if (r.bgResumed > 0) bgResumedTotal += r.bgResumed;
       if (r.popcorn === null) return;
       const hasVideo = r.count > 0;
       if (bestPopcorn === null || (hasVideo && !bestPopcornHasVideo)) {
@@ -1059,7 +1185,29 @@ async function runTick(force = false) {
       if (actionContexts.length > 0) {
         const after = await Promise.all(actionContexts.map((cid) => evaluateAgent(conn, cid)));
         conn.playingCount = after.reduce((sum, r) => sum + (r.ok && r.playing > 0 ? r.playing : 0), 0);
+        for (const r of after) {
+          if (r.ok && r.count > 0 && r.hidden !== null) videoHidden = r.hidden;
+          if (r.ok && r.bgResumed > 0) bgResumedTotal += r.bgResumed;
+        }
       }
+    }
+
+    if (bgResumedTotal > 0) {
+      log(`[miniapp:${conn.id}] slot=${conn.slot} bg-resume (${bgResumedTotal}x, playing=${conn.playingCount}/${conn.videoCount}, hidden=${videoHidden})`);
+    }
+    if (conn.videoCount > 0) {
+      const isPlayingNow = conn.playingCount > 0;
+      if (conn.lastLoggedPlaying === null) {
+        if (!isPlayingNow) {
+          log(`[miniapp:${conn.id}] slot=${conn.slot} state paused (playing=0/${conn.videoCount}, hidden=${videoHidden}, pausedByLimit=${conn.pausedByLimit})`);
+        }
+        conn.lastLoggedPlaying = isPlayingNow;
+      } else if (conn.lastLoggedPlaying !== isPlayingNow) {
+        log(`[miniapp:${conn.id}] slot=${conn.slot} state ${conn.lastLoggedPlaying ? 'playing' : 'paused'}->${isPlayingNow ? 'playing' : 'paused'} (playing=${conn.playingCount}/${conn.videoCount}, hidden=${videoHidden}, pausedByLimit=${conn.pausedByLimit})`);
+        conn.lastLoggedPlaying = isPlayingNow;
+      }
+    } else {
+      conn.lastLoggedPlaying = null;
     }
 
     // If all cached video/popcorn contexts vanished, rescan on the next tick.
