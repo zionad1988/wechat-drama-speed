@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 14;
+const BRIDGE_VERSION = 15;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -97,6 +97,7 @@ class MiniappConnection {
     this.pausedByLimit = false;
     this.belowLimitStreak = 0;
     this.resumeToken = 0;
+    this.reloadToken = 0;
     this.lastFullScan = 0;
     this.lastSeen = Date.now();
     this.ready = false;
@@ -255,21 +256,23 @@ function startServers() {
   log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
 }
 
-function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) {
+function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, reloadToken = 0) {
   const r = Number(rate);
   const l = Boolean(loop);
   const m = Boolean(mute);
   const fp = Boolean(forcePause);
   const rt = Number(resumeToken) || 0;
+  const rlt = Number(reloadToken) || 0;
   return `(function(){
     var R = ${r};
     var L = ${l};
     var M = ${m};
     var FP = ${fp};
     var RT = ${rt};
+    var RLT = ${rlt};
     var NATIVE_MIN = 0.0625;
     var S = globalThis.__GB_SPEED__ || (globalThis.__GB_SPEED__ = {
-      rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0,
+      rate: R, loop: L, mute: M, forcePause: FP, lastResumeToken: 0, lastReloadToken: 0,
       hiddenAt: 0, onVisChange: null, timer: null, vids: new WeakMap(),
       bgResumeEvents: 0, bgPlayingSession: false
     });
@@ -278,7 +281,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     S.mute = M;
     S.forcePause = FP;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 10) {
+    if (S.ver !== 11) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
       if (S.onVisChange && typeof document !== 'undefined') {
@@ -286,8 +289,9 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       S.onVisChange = null;
       S.lastResumeToken = 0;
+      S.lastReloadToken = 0;
       S.bgResumeEvents = 0;
-      S.ver = 10;
+      S.ver = 11;
     }
     if (!S.onVisChange && typeof document !== 'undefined') {
       S.hiddenAt = document.hidden ? Date.now() : 0;
@@ -573,7 +577,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       if (!st.onBgPauseGuard) {
         st.onBgPauseGuard = function () {
-          if (st.slowActive || st.ignorePause > 0) return;
+          if (st.slowActive || st.ignorePause > 0 || st.reloading) return;
           st.lastPauseAt = Date.now();
           if (S.forcePause) return;
           if (v.ended) {
@@ -647,10 +651,15 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
     function applyVideo(v, target, loopOn, muteOn, pauseOn) {
       var st = S.vids.get(v);
       var prevWasPlaying = false;
-      if (st && st.ver !== 10) {
+      if (st && st.ver !== 11) {
         prevWasPlaying = !!(st.slowActive && st.wasPlaying);
         clearRamp(st);
         if (st.bgResumeTimer) { clearTimeout(st.bgResumeTimer); st.bgResumeTimer = null; }
+        if (st.reloadTimer) { clearTimeout(st.reloadTimer); st.reloadTimer = null; }
+        if (st.onReloadMeta) {
+          v.removeEventListener('loadedmetadata', st.onReloadMeta);
+          v.removeEventListener('canplay', st.onReloadMeta);
+        }
         if (st.timer) { clearInterval(st.timer); st.timer = null; }
         if (st.onSeeking) { v.removeEventListener('seeking', st.onSeeking); v.removeEventListener('seeked', st.onSeeking); }
         if (st.onPlay) v.removeEventListener('play', st.onPlay);
@@ -674,13 +683,14 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
           (v.currentTime > 0 || !!S.bgPlayingSession);
         if (initPlaying) S.bgPlayingSession = true;
         st = {
-          ver: 10, timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
+          ver: 11, timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
           onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
           onMuteGuard: null, muteManaged: false, onPauseGuard: null,
           onBgPauseGuard: null, onBgPlayReset: null, lastPauseAt: 0,
           lastPlayStartedAt: initPlaying ? Date.now() : 0, lastBgRetryAt: 0,
           shouldPlay: initPlaying || initHiddenPlaying, userPaused: false,
+          reloading: false, reloadTimer: null, onReloadMeta: null,
           bgAutoResumes: 0, bgResumeTimer: null, rampTimer: null,
           rampTarget: null, lastPlayTime: 0, lastPlayWall: 0, lastRecoverWall: 0, target: target
         };
@@ -698,6 +708,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       applyLoop(v, st, loopOn);
       applyMute(v, st, muteOn);
       applyPauseGuard(v, st);
+      if (st.reloading) return;
       if (target < NATIVE_MIN - 1e-9) {
         clearRamp(st);
         st.lastPlayWall = 0;
@@ -808,6 +819,107 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       tryPlayElement(v);
     }
+    function reloadVideo(v, st) {
+      if (!v) return;
+      var wxv = getWxVideo(v);
+      if (st) {
+        clearRamp(st);
+        if (st.bgResumeTimer) { clearTimeout(st.bgResumeTimer); st.bgResumeTimer = null; }
+        if (st.reloadTimer) { clearTimeout(st.reloadTimer); st.reloadTimer = null; }
+        if (st.onReloadMeta) {
+          v.removeEventListener('loadedmetadata', st.onReloadMeta);
+          v.removeEventListener('canplay', st.onReloadMeta);
+          st.onReloadMeta = null;
+        }
+        if (st.slowActive || st.timer) {
+          st.wasPlaying = false;
+          stopSlow(v, st);
+        }
+        st.lastPlayWall = 0;
+        st.lastRecoverWall = 0;
+        st.lastBgRetryAt = 0;
+        st.bgAutoResumes = 0;
+        if (!S.forcePause) {
+          st.userPaused = false;
+          st.shouldPlay = true;
+        }
+      }
+      if (!S.forcePause) S.bgPlayingSession = true;
+      var prevTime = 0;
+      try {
+        if (v.currentTime && isFinite(v.currentTime) && !v.ended) {
+          prevTime = v.currentTime;
+        }
+      } catch (e) {}
+      var src = '';
+      try { src = String(v.currentSrc || v.src || (wxv && wxv.src) || ''); } catch (e) {}
+      var isBlob = src.indexOf('blob:') === 0;
+      if (!isBlob && typeof v.load === 'function') {
+        try {
+          if (!v.getAttribute('src') && !v.src && src) {
+            v.src = src;
+          }
+        } catch (e) {}
+        if (st) st.reloading = true;
+        var restored = false;
+        var finishReload = function () {
+          if (restored) return;
+          restored = true;
+          if (st) {
+            st.reloading = false;
+            if (st.reloadTimer) { clearTimeout(st.reloadTimer); st.reloadTimer = null; }
+            if (st.onReloadMeta) {
+              v.removeEventListener('loadedmetadata', st.onReloadMeta);
+              v.removeEventListener('canplay', st.onReloadMeta);
+              st.onReloadMeta = null;
+            }
+          }
+          try {
+            if (prevTime > 0.5 && (!v.duration || !isFinite(v.duration) || prevTime < v.duration - 0.5)) {
+              v.currentTime = prevTime;
+            }
+          } catch (e) {}
+          if (S.forcePause) {
+            pauseVideoElement(v);
+            return;
+          }
+          applyVideo(v, S.rate, S.loop, S.mute, false);
+          if (!st || !st.slowActive) {
+            tryPlayElement(v);
+          } else if (st) {
+            st.wasPlaying = true;
+            st.last = Date.now();
+          }
+        };
+        if (st) {
+          st.onReloadMeta = finishReload;
+          v.addEventListener('loadedmetadata', finishReload);
+          v.addEventListener('canplay', finishReload);
+          st.reloadTimer = setTimeout(finishReload, 800);
+        }
+        try { if (!v.paused) v.pause(); } catch (e) {}
+        try { v.load(); } catch (e) { finishReload(); return; }
+        if (!st) finishReload();
+        return;
+      }
+      try {
+        if (st) st.reloading = true;
+        if (!v.paused) v.pause();
+      } catch (e) {}
+      if (st) st.reloading = false;
+      try {
+        if (v.ended) v.currentTime = 0;
+        else if (prevTime > 0) v.currentTime = prevTime;
+      } catch (e) {}
+      if (!S.forcePause) {
+        if (st && st.slowActive) {
+          st.wasPlaying = true;
+          st.last = Date.now();
+        } else {
+          tryPlayElement(v);
+        }
+      }
+    }
     function parseDigits(text) {
       var s = String(text || '').replace(/\\s+/g, '');
       if (!/^\\d+$/.test(s)) return null;
@@ -903,19 +1015,23 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       }
       return null;
     }
-    function apply(target, loopOn, muteOn, pauseOn, resumeToken, fromTimer) {
+    function apply(target, loopOn, muteOn, pauseOn, resumeToken, fromTimer, reloadToken) {
       if (typeof document === 'undefined') return { videos: -1, playing: 0, popcorn: null, profile: null, hidden: null, bgResumed: 0 };
       S.forcePause = !!pauseOn;
+      var doReload = (reloadToken > 0 && S.lastReloadToken !== reloadToken);
+      if (doReload) S.lastReloadToken = reloadToken;
       var doResume = (!S.forcePause && resumeToken > 0 && S.lastResumeToken !== resumeToken);
       if (doResume) S.lastResumeToken = resumeToken;
       var list = document.querySelectorAll('video');
       for (var i = 0; i < list.length; i++) applyVideo(list[i], target, loopOn, muteOn, S.forcePause);
       var active = findActiveVideo(list);
-      if (doResume) {
+      if (doReload) {
+        if (active) reloadVideo(active, S.vids.get(active));
+      } else if (doResume) {
         if (active) resumeVideo(active, S.vids.get(active));
       } else if (!S.forcePause && document.hidden && active) {
         var ast = S.vids.get(active);
-        if (ast && !ast.slowActive && !ast.userPaused && ast.shouldPlay) {
+        if (ast && !ast.slowActive && !ast.userPaused && ast.shouldPlay && !ast.reloading) {
           if (active.paused || (active.ended && S.loop)) {
             if (Date.now() - (ast.lastBgRetryAt || 0) >= 1000) {
               scheduleBgResume(active, ast, !!S.loop);
@@ -948,9 +1064,9 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0) 
       };
     }
     if (!S.timer) {
-      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute, S.forcePause, 0, true); }, 800);
+      S.timer = setInterval(function () { apply(S.rate, S.loop, S.mute, S.forcePause, 0, true, 0); }, 800);
     }
-    return apply(R, L, M, FP, RT, false);
+    return apply(R, L, M, FP, RT, false, RLT);
   })()`;
 }
 
@@ -1027,7 +1143,7 @@ function updatePopcornState(conn, bestPopcorn, needFullScan, limit = popcornLimi
 
 async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
   const r = await conn.evaluate(
-    agentExpression(desiredRate, desiredLoop, desiredMute, conn.pausedByLimit, conn.resumeToken),
+    agentExpression(desiredRate, desiredLoop, desiredMute, conn.pausedByLimit, conn.resumeToken, conn.reloadToken),
     contextId,
     timeoutMs,
   );
@@ -1424,6 +1540,32 @@ const httpServer = http.createServer(async (req, res) => {
       else desiredMute = parsed;
       await tick(true);
       sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/reload') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const targetId = firstDefined(url.searchParams.get('id'), body.id);
+      let targets = 0;
+      let reloaded = 0;
+      for (const conn of miniapps) {
+        if (!isTarget(conn)) continue;
+        if (targetId && conn.id !== String(targetId)) continue;
+        targets += 1;
+        conn.reloadToken += 1;
+        conn.lastFullScan = 0;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} reload requested (token=${conn.reloadToken})`);
+      }
+      if (targets > 0) {
+        await tick(true);
+        for (const conn of miniapps) {
+          if (!isTarget(conn)) continue;
+          if (targetId && conn.id !== String(targetId)) continue;
+          if (conn.videoCount > 0) reloaded += 1;
+        }
+      }
+      sendJson(res, 200, { ...statusPayload(), targets, reloaded });
       return;
     }
 

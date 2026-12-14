@@ -32,7 +32,7 @@ APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 14
+BRIDGE_VERSION = 15
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
@@ -1993,6 +1993,7 @@ class App:
         self._limit_drag_start_pos = None
         self._bridge_start_pending = True
         self._window_scan_busy = False
+        self._reload_busy = False
         self._in_tray = False
         self._tray_seq = 0
         self._tray_added = False
@@ -2078,6 +2079,15 @@ class App:
             font=("Microsoft YaHei UI", 9),
         )
         self.mute_btn.pack(side="right", padx=(0, 6), ipady=2)
+
+        self.reload_btn = tk.Button(
+            header, text="重启", command=self.reload_videos, width=6,
+            bg=COLORS["btn"], fg=COLORS["text"],
+            activebackground=COLORS["active"], activeforeground="#ffffff",
+            relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+            font=("Microsoft YaHei UI", 9),
+        )
+        self.reload_btn.pack(side="right", padx=(0, 6), ipady=2)
 
         row = tk.Frame(r, bg=COLORS["bg"])
         row.pack(fill="x", padx=10, pady=(8, 0))
@@ -2324,6 +2334,22 @@ class App:
     def toggle_mute(self):
         self.set_mute(not self.mute, save=True)
 
+    def reload_videos(self):
+        if self._closing or self._reload_busy:
+            return
+        self._reload_busy = True
+        self.reload_btn.configure(text="重启中", state="disabled")
+        gens = self._current_gens()
+        threading.Thread(target=self._reload_videos_bg, args=(gens,), daemon=True).start()
+
+    def _reload_videos_bg(self, gens):
+        try:
+            result = api("/api/reload", "POST", {}, timeout=6.0)
+            self.events.put(("reload_done", (True, gens, result)))
+        except Exception as e:
+            log("reload videos failed:", e)
+            self.events.put(("reload_done", (False, gens, str(e))))
+
     def _set_flag(self, key, path, gen_attr, btn_updater, done_kind, value, save=True, clear_initial=False):
         value = bool(value)
         setattr(self, gen_attr, getattr(self, gen_attr) + 1)
@@ -2518,6 +2544,31 @@ class App:
                     self._bridge_down = False
                     r_gen, l_gen, m_gen, p_gen, status = data
                     self.apply_status(r_gen, l_gen, m_gen, p_gen, status)
+                elif kind == "reload_done" and data:
+                    self._reload_busy = False
+                    if hasattr(self, "reload_btn"):
+                        self.reload_btn.configure(text="重启", state="normal")
+                    ok, gens, payload = data
+                    if ok and isinstance(payload, dict):
+                        self._bridge_down = False
+                        if int(payload.get("reloaded") or 0) > 0:
+                            msg = "已重新加载视频"
+                            fg = COLORS["green"]
+                        elif int(payload.get("miniapps") or 0) > 0:
+                            msg = "当前窗口暂无可重启的视频"
+                            fg = "#ffd166"
+                        else:
+                            msg = "暂无已连接的短剧窗口"
+                            fg = "#ffd166"
+                        if not self._notice_sticky:
+                            self._notice_until = time.monotonic() + 3.0
+                        self.apply_status(*gens, payload)
+                        if not self._notice_sticky:
+                            self.detail_label.configure(text=msg, fg=fg)
+                    else:
+                        if not self._notice_sticky:
+                            self._notice_until = time.monotonic() + 4.0
+                            self.detail_label.configure(text="重启视频失败，请检查后台服务", fg="#ff8a80")
                 elif kind == "avatar_ready" and data:
                     url, nickname, png_path = data
                     self._avatar_fetching.pop(url, None)
