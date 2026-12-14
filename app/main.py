@@ -32,7 +32,7 @@ APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 12
+BRIDGE_VERSION = 13
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
@@ -422,14 +422,14 @@ def _find_main_window(user32=None):
     return int(hwnd) if hwnd else 0
 
 
-def _snapshot_processes():
+def _snapshot_processes(strict=False):
     """Return (pid, ppid, exe name) using one toolhelp snapshot."""
     if os.name != "nt":
         return []
     k32 = _kernel32()
     snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
     if not snap or snap == ctypes.c_void_p(-1).value:
-        return []
+        return None if strict else []
     entry = _PROCESSENTRY32W()
     entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
     rows = []
@@ -1169,6 +1169,26 @@ def _candidate_node_paths():
     return candidates
 
 
+def _pid_alive(pid):
+    pid = int(pid or 0)
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    k32 = _kernel32()
+    handle = k32.OpenProcess(0x00100000, False, pid)
+    if not handle:
+        return ctypes.get_last_error() == 5
+    try:
+        return k32.WaitForSingleObject(handle, 0) == 258
+    finally:
+        k32.CloseHandle(handle)
+
+
 class BridgeServer:
     def __init__(self):
         self.proc = None
@@ -1185,12 +1205,12 @@ class BridgeServer:
     def healthy(self, timeout=0.5):
         return self.health_info(timeout=timeout) is not None
 
-    def _stop_stale_bridge(self):
+    def _bridge_pids(self):
+        pids = set()
         try:
             import psutil
         except Exception:
-            return False
-        stopped = False
+            return pids
         target = os.path.normcase(os.path.join(ROOT, "server", "bridge.cjs"))
         for p in psutil.process_iter(["pid", "name", "cmdline"]):
             try:
@@ -1199,13 +1219,42 @@ class BridgeServer:
                     continue
                 cmdline = " ".join(p.info.get("cmdline") or [])
                 if target in os.path.normcase(cmdline):
-                    log("stopping outdated bridge pid=", p.info["pid"])
-                    p.terminate()
-                    stopped = True
+                    pids.add(int(p.info["pid"]))
             except Exception:
                 pass
+        try:
+            for conn in psutil.net_connections(kind="tcp"):
+                laddr = getattr(conn, "laddr", None)
+                if not laddr or getattr(laddr, "port", None) != 62010:
+                    continue
+                if conn.status != psutil.CONN_LISTEN or not conn.pid:
+                    continue
+                pids.add(int(conn.pid))
+        except Exception as e:
+            log("list bridge listeners failed:", e)
+        pids.discard(os.getpid())
+        return pids
+
+    def _stop_stale_bridge(self):
+        pids = self._bridge_pids()
+        if not pids:
+            return not self.healthy(0.2)
+        stopped = False
+        try:
+            import psutil
+        except Exception:
+            return not self.healthy(0.2)
+        no_such = getattr(psutil, "NoSuchProcess", None)
+        for pid in pids:
+            try:
+                log("stopping outdated bridge pid=", pid)
+                psutil.Process(pid).terminate()
+                stopped = True
+            except Exception as e:
+                if no_such is not None and isinstance(e, no_such):
+                    stopped = True
         if not stopped:
-            return False
+            return not self.healthy(0.2)
         deadline = time.time() + 2.5
         while time.time() < deadline:
             if not self.healthy(0.2):
@@ -1225,7 +1274,9 @@ class BridgeServer:
         self.start_error = ""
         info = self.health_info()
         if info is not None:
-            if isinstance(info, dict) and info.get("version") == BRIDGE_VERSION:
+            parent = int(info.get("parentPid") or 0) if isinstance(info, dict) else 0
+            same_version = isinstance(info, dict) and info.get("version") == BRIDGE_VERSION
+            if same_version and parent and (parent == os.getpid() or _pid_alive(parent)):
                 self.external = True
                 log("bridge already running, reuse it")
                 return True
@@ -1260,6 +1311,7 @@ class BridgeServer:
         if os.name == "nt":
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         env = os.environ.copy()
+        env["GB_PARENT_PID"] = str(os.getpid())
         if init_rate is not None:
             env["GB_INIT_RATE"] = str(init_rate)
         if init_loop is not None:
@@ -1357,16 +1409,25 @@ class Injector(threading.Thread):
                 t_find = time.perf_counter()
                 main_pids = self.find_main_pids(_WECHAT_HOSTS)
                 find_ms = (time.perf_counter() - t_find) * 1000
+                if main_pids is None:
+                    log("process snapshot failed, skip poll")
+                    self.stop_event.wait(0.5)
+                    continue
                 main_set = set(main_pids)
                 for pid in list(self.failed.keys()):
                     if pid not in main_set:
                         self.failed.pop(pid, None)
                 had_sessions = bool(self.sessions)
+                detached_now = False
                 for pid in list(self.sessions.keys()):
                     if pid not in main_set or not self.alive(pid):
                         self.detach(pid)
+                        detached_now = True
                 if had_sessions and not self.sessions:
                     self.emit("inject_detached", None)
+                if detached_now:
+                    self.stop_event.wait(0.5)
+                    continue
                 now = time.time()
                 if now < self._attach_block_until:
                     self.stop_event.wait(0.5)
@@ -1400,13 +1461,20 @@ class Injector(threading.Thread):
         try:
             p = self.psutil.Process(pid)
             return p.is_running() and p.status() != self.psutil.STATUS_ZOMBIE
-        except Exception:
+        except Exception as e:
+            no_such = getattr(self.psutil, "NoSuchProcess", None)
+            if no_such is not None and isinstance(e, no_such):
+                return False
+            if os.name == "nt":
+                return _pid_alive(pid)
             return False
 
     def find_main_pids(self, parents=_WECHAT_HOSTS):
         """Return WeChatAppEx main process pids launched by the given host processes."""
         wanted = set(parents)
-        rows = _snapshot_processes()
+        rows = _snapshot_processes(strict=True)
+        if rows is None:
+            return None
         names = {pid: name for pid, _ppid, name in rows}
         out = []
         for pid, ppid, name in rows:
@@ -1595,6 +1663,230 @@ class Injector(threading.Thread):
         log("detached pid=", pid)
 
 
+_NATIVE_CRASH_CODES = {
+    3221225477,  # 0xC0000005
+    3221226505,  # 0xC0000409
+    -1073741819,
+    -1073740791,
+}
+
+
+class InjectorHost:
+    """Run Frida injection in a child process so a native crash keeps the window up."""
+
+    def __init__(self, events, stop_event):
+        self.events = events
+        self.stop_event = stop_event
+        self.proc = None
+        self._proc_lock = threading.Lock()
+        self._thread = None
+        self._restart_delay = 2.0
+        self._stop_event_name = (
+            "Local\\GreenBubbleDramaSpeed_InjectorStop_%d_%d" % (os.getpid(), id(self))
+            if os.name == "nt" else ""
+        )
+        self._stop_event_handle = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, name="injector-host", daemon=True)
+        self._thread.start()
+
+    def is_alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def _ensure_stop_event(self):
+        if os.name != "nt" or not self._stop_event_name:
+            return
+        k32 = _kernel32()
+        if not self._stop_event_handle:
+            self._stop_event_handle = k32.CreateEventW(None, True, False, self._stop_event_name)
+        if self._stop_event_handle:
+            k32.ResetEvent(self._stop_event_handle)
+
+    def _signal_child_stop(self):
+        if os.name == "nt" and self._stop_event_handle:
+            try:
+                _kernel32().SetEvent(self._stop_event_handle)
+            except Exception:
+                pass
+
+    def _close_stop_event(self):
+        handle = self._stop_event_handle
+        self._stop_event_handle = None
+        if handle and os.name == "nt":
+            try:
+                _kernel32().CloseHandle(handle)
+            except Exception:
+                pass
+
+    def join(self, timeout=1.5):
+        self.stop_event.set()
+        with self._proc_lock:
+            self._signal_child_stop()
+            proc = self.proc
+        if proc is not None and proc.poll() is None:
+            graceful_wait = min(0.9, max(0.2, float(timeout or 1.5) * 0.6))
+            try:
+                proc.wait(timeout=graceful_wait)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.3)
+                except Exception:
+                    pass
+        if self._thread is not None:
+            self._thread.join(timeout)
+        with self._proc_lock:
+            self._close_stop_event()
+
+    def _spawn(self):
+        with self._proc_lock:
+            if self.stop_event.is_set():
+                return None
+            self._ensure_stop_event()
+        env = os.environ.copy()
+        env["GB_INJECTOR_PARENT"] = str(os.getpid())
+        if self._stop_event_name:
+            env["GB_INJECTOR_STOP_EVENT"] = self._stop_event_name
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+        return subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--injector"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=flags,
+        )
+
+    def _run(self):
+        while not self.stop_event.is_set():
+            try:
+                proc = self._spawn()
+            except Exception as e:
+                log("injector spawn failed:", e)
+                self.events.put(("inject_error", "注入进程启动失败: %s" % e))
+                if self.stop_event.wait(self._restart_delay):
+                    return
+                self._restart_delay = min(15.0, self._restart_delay * 2)
+                continue
+            if proc is None:
+                return
+            with self._proc_lock:
+                if self.stop_event.is_set():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=0.3)
+                    except Exception:
+                        pass
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+                    return
+                self.proc = proc
+            started_at = time.monotonic()
+            log("injector started pid=", proc.pid)
+            try:
+                for raw in proc.stdout:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except Exception:
+                        log("injector:", line)
+                        continue
+                    if isinstance(msg, dict) and msg.get("kind"):
+                        self.events.put((msg.get("kind"), msg.get("text")))
+            except Exception as e:
+                log("injector read failed:", e)
+            finally:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            code = proc.wait()
+            with self._proc_lock:
+                self.proc = None
+            if self.stop_event.is_set():
+                return
+            if time.monotonic() - started_at >= 60.0:
+                self._restart_delay = 2.0
+            log("injector exited code=", code)
+            self.events.put(("inject_detached", None))
+            if code in _NATIVE_CRASH_CODES:
+                text = "注入模块崩溃，窗口已保留，正在重新挂接"
+            else:
+                text = "注入进程已退出 (%s)，正在重新挂接" % code
+            self.events.put(("inject_error", text))
+            if self.stop_event.wait(self._restart_delay):
+                return
+            self._restart_delay = min(15.0, self._restart_delay * 2)
+
+
+def _injector_process_main():
+    parent = int(os.environ.get("GB_INJECTOR_PARENT") or "0")
+    stop_name = os.environ.get("GB_INJECTOR_STOP_EVENT") or ""
+    stop_event = threading.Event()
+    events = queue.Queue()
+
+    def watch_parent():
+        stop_handle = None
+        if os.name == "nt" and stop_name:
+            try:
+                stop_handle = _kernel32().OpenEventW(0x00100000, False, stop_name)
+            except Exception:
+                stop_handle = None
+        try:
+            while not stop_event.is_set():
+                if stop_handle:
+                    if _kernel32().WaitForSingleObject(stop_handle, 500) == 0:
+                        stop_event.set()
+                        events.put((None, None))
+                        return
+                elif stop_event.wait(0.5):
+                    return
+                if parent and not _pid_alive(parent):
+                    stop_event.set()
+                    events.put((None, None))
+                    return
+        finally:
+            if stop_handle:
+                try:
+                    _kernel32().CloseHandle(stop_handle)
+                except Exception:
+                    pass
+
+    threading.Thread(target=watch_parent, daemon=True).start()
+    injector = Injector(events, stop_event)
+    injector.start()
+    while not stop_event.is_set():
+        try:
+            kind, text = events.get(timeout=0.3)
+        except queue.Empty:
+            if not injector.is_alive():
+                break
+            continue
+        if kind is None:
+            continue
+        payload = (json.dumps({"kind": kind, "text": text}, ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(1, view)
+                if written <= 0:
+                    raise OSError("short stdout write")
+                view = view[written:]
+        except Exception:
+            stop_event.set()
+            break
+    stop_event.set()
+    injector.join(timeout=2)
+    return 0
+
+
 # ---------------- Windows global hotkeys ----------------
 
 MOD_ALT = 0x0001
@@ -1719,7 +2011,7 @@ class App:
         self._limit_dialog = None
 
         self.bridge = BridgeServer()
-        self.injector = Injector(self.events, self.stop_event)
+        self.injector = InjectorHost(self.events, self.stop_event)
 
         self.build_ui()
         self._install_window_hooks()
@@ -2253,17 +2545,23 @@ class App:
                     self.detail_label.configure(text=str(data), fg="#ff8a80")
                     self.update_status_line()
                 elif kind == "inject":
-                    self._notice_sticky = False
-                    self._notice_until = time.monotonic() + 3.5
                     text = str(data)
                     if text.startswith("已注入"):
+                        self._notice_sticky = False
+                        self._notice_until = time.monotonic() + 3.5
                         first_ready = self._ready_at is None
                         self.script_state = "ready"
                         if first_ready or not self.last_status.get("connected"):
                             self._ready_at = time.monotonic()
                             if first_ready and self._window_checked:
                                 self._open_when_ready = self._window_open
-                    self.detail_label.configure(text=text, fg=COLORS["muted"])
+                        self.detail_label.configure(text=text, fg=COLORS["muted"])
+                    else:
+                        if self.script_state == "error":
+                            self.script_state = "starting"
+                        if not self._notice_sticky and time.monotonic() >= self._notice_until:
+                            self._notice_until = time.monotonic() + 3.5
+                            self.detail_label.configure(text=text, fg=COLORS["muted"])
                     self.update_status_line()
                 elif kind == "inject_detached":
                     self.script_state = "starting"
@@ -3533,6 +3831,8 @@ def main():
             except Exception:
                 pass
         return
+    if "--injector" in sys.argv[1:]:
+        raise SystemExit(_injector_process_main())
     if "--tray-host" in sys.argv[1:]:
         raise SystemExit(_tray_host_main())
     if _relaunch_branded():
@@ -3562,6 +3862,10 @@ def main():
         try:
             _post_tray_host("exit")
             app._remove_tray_icon()
+        except Exception:
+            pass
+        try:
+            app.injector.join(timeout=1.5)
         except Exception:
             pass
         try:

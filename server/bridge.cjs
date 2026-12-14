@@ -8,7 +8,8 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 12;
+const BRIDGE_VERSION = 13;
+const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
 const MAX_RATE = 10.0;
@@ -1238,7 +1239,7 @@ const httpServer = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && path === '/api/health') {
-      sendJson(res, 200, { ok: true, version: BRIDGE_VERSION });
+      sendJson(res, 200, { ok: true, version: BRIDGE_VERSION, parentPid: PARENT_PID || null });
       return;
     }
 
@@ -1301,6 +1302,19 @@ if (require.main === module) {
   });
 
   setInterval(() => { tick(false).catch((e) => log('[tick] error', e.message)); }, 1200).unref();
+
+  if (PARENT_PID) {
+    setInterval(() => {
+      try {
+        process.kill(PARENT_PID, 0);
+      } catch (e) {
+        if (e && e.code === 'ESRCH') {
+          log('[bridge] parent exited, stopping');
+          process.exit(0);
+        }
+      }
+    }, 1000).unref();
+  }
 
   process.on('SIGINT', () => process.exit(0));
   process.on('SIGTERM', () => process.exit(0));
