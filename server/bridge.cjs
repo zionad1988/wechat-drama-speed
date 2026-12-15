@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 15;
+const BRIDGE_VERSION = 16;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -18,6 +18,8 @@ const DEFAULT_LOOP = true;
 const DEFAULT_MUTE = true;
 const DEFAULT_POPCORN_LIMIT = 38000;
 const RESET_CONFIRM_TICKS = 2;
+const POPCORN_COMPARE_INTERVAL_MS = 30 * 60 * 1000;
+const POPCORN_COMPARE_DIFF_THRESHOLD = 1000;
 
 function firstDefined() {
   for (let i = 0; i < arguments.length; i++) {
@@ -74,6 +76,16 @@ function safeParse(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function bumpResumeToken(conn) {
+  const nowToken = Date.now();
+  conn.resumeToken = nowToken > conn.resumeToken ? nowToken : conn.resumeToken + 1;
+  return conn.resumeToken;
+}
+
 class MiniappConnection {
   constructor(ws) {
     this.ws = ws;
@@ -92,6 +104,13 @@ class MiniappConnection {
     this.popcornScore = null;
     this.popcornSource = null;
     this.popcornUpdatedAt = 0;
+    this.tagPopcornScore = null;
+    this.dialogPopcornScore = null;
+    this.lastDialogCompareScore = null;
+    this.lastDialogCompareAt = 0;
+    this.staleTagBaseline = null;
+    this.dialogAtStaleBaseline = null;
+    this.staleUnderLimitTag = null;
     this.userNickname = null;
     this.userAvatarUrl = null;
     this.pausedByLimit = false;
@@ -256,6 +275,175 @@ function startServers() {
   log(`[cdp] ws://127.0.0.1:${CDP_PORT}`);
 }
 
+const POPCORN_READERS_JS = `
+    function parseDigits(text) {
+      var s = String(text || '').replace(/\\s+/g, '');
+      if (!/^\\d+$/.test(s)) return null;
+      var n = Number(s);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+    }
+    function readTagPopcorn() {
+      if (typeof document === 'undefined') return null;
+      var tags = document.querySelectorAll('wx-third-biz-tag');
+      for (var i = 0; i < tags.length; i++) {
+        var tag = tags[i];
+        var labelEl = tag.querySelector('.biz-tag--ellipsis');
+        var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
+        if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
+        var numEls = tag.querySelectorAll('.biz-tag--number');
+        if (numEls && numEls.length > 0) {
+          var buf = '';
+          for (var j = 0; j < numEls.length; j++) {
+            buf += (numEls[j].textContent || '').trim();
+          }
+          var parsed = parseDigits(buf);
+          if (parsed !== null) return parsed;
+        }
+        var w = tag.__wxElement;
+        if (w && w.data && typeof w.data.count === 'number' && Number.isFinite(w.data.count) && w.data.count >= 0) {
+          return Math.floor(w.data.count);
+        }
+      }
+      return null;
+    }
+    function isDialogHidden(dlg) {
+      var dw = dlg && dlg.__wxElement;
+      return !!(dw && dw.data && dw.data.showDetailDialog === false);
+    }
+    function readDialogPopcorn() {
+      if (typeof document === 'undefined') return null;
+      var dlgs = document.querySelectorAll('wx-third-biz-dialog');
+      for (var k = 0; k < dlgs.length; k++) {
+        var dlg = dlgs[k];
+        if (isDialogHidden(dlg)) continue;
+        var dLabel = dlg.querySelector('.biz-dialog--label');
+        var dLabelTxt = dLabel ? (dLabel.textContent || '') : '';
+        if (dLabelTxt.indexOf('爆米花') !== -1) {
+          var dNum = dlg.querySelector('.biz-dialog--number');
+          if (dNum) {
+            var dp = parseDigits(dNum.textContent || '');
+            if (dp !== null) return dp;
+          }
+        }
+        var dw = dlg.__wxElement;
+        if (dw && dw.data && dw.data.showDetailDialog !== false &&
+            typeof dw.data.count === 'number' && Number.isFinite(dw.data.count) && dw.data.count >= 0) {
+          return Math.floor(dw.data.count);
+        }
+      }
+      var panels = document.querySelectorAll('.biz-dialog--third-biz-detail-panel, .biz-dialog--label');
+      for (var m = 0; m < panels.length; m++) {
+        var panel = panels[m];
+        var ownerDlg = panel.closest ? panel.closest('wx-third-biz-dialog') : null;
+        if (ownerDlg && isDialogHidden(ownerDlg)) continue;
+        var pt = (panel.innerText || panel.textContent || '');
+        var match = pt.match(/今日获得爆米花\\s*(\\d+)/);
+        if (match) {
+          var mp = parseDigits(match[1]);
+          if (mp !== null) return mp;
+        }
+        if (panel.classList && panel.classList.contains('biz-dialog--label') &&
+            pt.indexOf('今日获得爆米花') !== -1 && panel.nextElementSibling) {
+          var sp = parseDigits(panel.nextElementSibling.textContent || '');
+          if (sp !== null) return sp;
+        }
+      }
+      return null;
+    }
+    function readPopcorn() {
+      var tagScore = readTagPopcorn();
+      var dialogScore = readDialogPopcorn();
+      if (tagScore === null && dialogScore === null) return null;
+      return {
+        score: dialogScore !== null ? dialogScore : tagScore,
+        source: dialogScore !== null ? 'dialog' : 'tag',
+        tagScore: tagScore,
+        dialogScore: dialogScore
+      };
+    }
+`;
+
+const DISPATCH_TAP_JS = `
+    function dispatchTap(el, yRatio) {
+      if (!el) return false;
+      var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      var cx = r && r.width > 0 ? (r.left + r.width / 2) : 20;
+      var cy = r && r.height > 0
+        ? (r.top + (typeof yRatio === 'number' ? Math.max(10, Math.min(50, r.height * yRatio)) : r.height / 2))
+        : 20;
+      ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach(function(type) {
+        var ev;
+        if (type.indexOf('pointer') === 0 && typeof PointerEvent === 'function') {
+          ev = new PointerEvent(type, {
+            bubbles: true, cancelable: true, view: window,
+            clientX: cx, clientY: cy, pointerId: 1, isPrimary: true,
+            button: 0, buttons: type.indexOf('down') !== -1 ? 1 : 0
+          });
+        } else {
+          ev = new MouseEvent(type, {
+            bubbles: true, cancelable: true, view: window,
+            clientX: cx, clientY: cy,
+            button: 0, buttons: type === 'mousedown' ? 1 : 0
+          });
+        }
+        el.dispatchEvent(ev);
+      });
+      return true;
+    }
+`;
+
+function readPopcornOnlyExpression() {
+  return `(function(){
+    ${POPCORN_READERS_JS}
+    return readPopcorn();
+  })()`;
+}
+
+function openPopcornDialogExpression() {
+  return `(function(){
+    if (typeof document === 'undefined') return { ok: false, reason: 'no-document' };
+    ${POPCORN_READERS_JS}
+    ${DISPATCH_TAP_JS}
+    if (readDialogPopcorn() !== null) return { ok: true, alreadyOpen: true };
+    var tags = document.querySelectorAll('wx-third-biz-tag');
+    var target = null;
+    for (var i = 0; i < tags.length; i++) {
+      var tag = tags[i];
+      var labelEl = tag.querySelector('.biz-tag--ellipsis');
+      var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
+      if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
+      target = tag.querySelector('.biz-tag--tag-cnt') || tag;
+      break;
+    }
+    if (!target) return { ok: false, reason: 'no-tag' };
+    var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : null;
+    if (!rect || rect.width <= 0 || rect.height <= 0) return { ok: false, reason: 'no-visible-tag' };
+    dispatchTap(target);
+    return { ok: true, alreadyOpen: false };
+  })()`;
+}
+
+function closePopcornDialogExpression() {
+  return `(function(){
+    if (typeof document === 'undefined') return { stillOpen: false };
+    ${DISPATCH_TAP_JS}
+    var dlgs = document.querySelectorAll('wx-third-biz-dialog');
+    var openDlg = null;
+    for (var i = 0; i < dlgs.length; i++) {
+      var dw = dlgs[i].__wxElement;
+      if (dw && dw.data && dw.data.showDetailDialog === false && !dw.data.showRuleDialog) continue;
+      openDlg = dlgs[i];
+      break;
+    }
+    if (!openDlg) return { stillOpen: false };
+    if (openDlg.querySelector('.screen--fade-out, .screen--slide-down')) return { stillOpen: false };
+    var mask = openDlg.querySelector('.screen--mask') || openDlg.querySelector('.screen--header');
+    if (!mask) return { stillOpen: true };
+    dispatchTap(mask, 0.1);
+    return { stillOpen: true };
+  })()`;
+}
+
 function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, reloadToken = 0) {
   const r = Number(rate);
   const l = Boolean(loop);
@@ -281,7 +469,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, 
     S.mute = M;
     S.forcePause = FP;
     if (!S.vids) S.vids = new WeakMap();
-    if (S.ver !== 11) {
+    if (S.ver !== 12) {
       if (S.timer) clearInterval(S.timer);
       S.timer = null;
       if (S.onVisChange && typeof document !== 'undefined') {
@@ -291,7 +479,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, 
       S.lastResumeToken = 0;
       S.lastReloadToken = 0;
       S.bgResumeEvents = 0;
-      S.ver = 11;
+      S.ver = 12;
     }
     if (!S.onVisChange && typeof document !== 'undefined') {
       S.hiddenAt = document.hidden ? Date.now() : 0;
@@ -651,7 +839,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, 
     function applyVideo(v, target, loopOn, muteOn, pauseOn) {
       var st = S.vids.get(v);
       var prevWasPlaying = false;
-      if (st && st.ver !== 11) {
+      if (st && st.ver !== 12) {
         prevWasPlaying = !!(st.slowActive && st.wasPlaying);
         clearRamp(st);
         if (st.bgResumeTimer) { clearTimeout(st.bgResumeTimer); st.bgResumeTimer = null; }
@@ -683,7 +871,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, 
           (v.currentTime > 0 || !!S.bgPlayingSession);
         if (initPlaying) S.bgPlayingSession = true;
         st = {
-          ver: 11, timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
+          ver: 12, timer: null, slowActive: false, wasPlaying: false, finishingEnded: false,
           ignorePause: 0, last: 0, onSeeking: null, onPlay: null, onPause: null,
           onLoadStart: null, onEnded: null, onEndedCapture: null, loopManaged: false,
           onMuteGuard: null, muteManaged: false, onPauseGuard: null,
@@ -920,71 +1108,7 @@ function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, 
         }
       }
     }
-    function parseDigits(text) {
-      var s = String(text || '').replace(/\\s+/g, '');
-      if (!/^\\d+$/.test(s)) return null;
-      var n = Number(s);
-      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
-    }
-    function readPopcorn() {
-      if (typeof document === 'undefined') return null;
-      // 1. 优先读取底部角标“笔笔省爆米花 已得”
-      var tags = document.querySelectorAll('wx-third-biz-tag');
-      for (var i = 0; i < tags.length; i++) {
-        var tag = tags[i];
-        var labelEl = tag.querySelector('.biz-tag--ellipsis');
-        var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
-        if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
-        var numEls = tag.querySelectorAll('.biz-tag--number');
-        if (numEls && numEls.length > 0) {
-          var buf = '';
-          for (var j = 0; j < numEls.length; j++) {
-            buf += (numEls[j].textContent || '').trim();
-          }
-          var parsed = parseDigits(buf);
-          if (parsed !== null) return { score: parsed, source: 'tag' };
-        }
-        var w = tag.__wxElement;
-        if (w && w.data && typeof w.data.count === 'number' && Number.isFinite(w.data.count) && w.data.count >= 0) {
-          return { score: Math.floor(w.data.count), source: 'tag' };
-        }
-      }
-      // 2. 获取不到时回退读取“今日获得爆米花”弹窗数值
-      var dlgs = document.querySelectorAll('wx-third-biz-dialog');
-      for (var k = 0; k < dlgs.length; k++) {
-        var dlg = dlgs[k];
-        var dLabel = dlg.querySelector('.biz-dialog--label');
-        var dLabelTxt = dLabel ? (dLabel.textContent || '') : '';
-        if (dLabelTxt.indexOf('爆米花') !== -1) {
-          var dNum = dlg.querySelector('.biz-dialog--number');
-          if (dNum) {
-            var dp = parseDigits(dNum.textContent || '');
-            if (dp !== null) return { score: dp, source: 'dialog' };
-          }
-        }
-        var dw = dlg.__wxElement;
-        if (dw && dw.data && dw.data.showDetailDialog !== false &&
-            typeof dw.data.count === 'number' && Number.isFinite(dw.data.count) && dw.data.count >= 0) {
-          return { score: Math.floor(dw.data.count), source: 'dialog' };
-        }
-      }
-      var panels = document.querySelectorAll('.biz-dialog--third-biz-detail-panel, .biz-dialog--label');
-      for (var m = 0; m < panels.length; m++) {
-        var panel = panels[m];
-        var pt = (panel.innerText || panel.textContent || '');
-        var match = pt.match(/今日获得爆米花\\s*(\\d+)/);
-        if (match) {
-          var mp = parseDigits(match[1]);
-          if (mp !== null) return { score: mp, source: 'dialog' };
-        }
-        if (panel.classList && panel.classList.contains('biz-dialog--label') &&
-            pt.indexOf('今日获得爆米花') !== -1 && panel.nextElementSibling) {
-          var sp = parseDigits(panel.nextElementSibling.textContent || '');
-          if (sp !== null) return { score: sp, source: 'dialog' };
-        }
-      }
-      return null;
-    }
+${POPCORN_READERS_JS}
     function pickSelfProfile(items) {
       if (!Array.isArray(items)) return null;
       for (var i = 0; i < items.length; i++) {
@@ -1111,34 +1235,221 @@ function assignTargetSlot(conn) {
   return slot;
 }
 
-function updatePopcornState(conn, bestPopcorn, needFullScan, limit = popcornLimit, confirmTicks = RESET_CONFIRM_TICKS) {
-  let actionNeeded = false;
-  if (bestPopcorn !== null) {
-    conn.popcornScore = bestPopcorn.score;
-    conn.popcornSource = bestPopcorn.source;
-    conn.popcornUpdatedAt = Date.now();
-    if (conn.popcornScore >= limit) {
+function applyThresholdTransition(conn, score, limit, confirmTicks, label = '') {
+  const tagNote = label ? ` (${label})` : '';
+  if (score >= limit) {
+    conn.belowLimitStreak = 0;
+    if (!conn.pausedByLimit) {
+      conn.pausedByLimit = true;
+      log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${score}${tagNote} >= ${limit}, pausing`);
+      return true;
+    }
+    return false;
+  }
+  if (conn.pausedByLimit) {
+    conn.belowLimitStreak += 1;
+    if (conn.belowLimitStreak >= confirmTicks) {
+      conn.pausedByLimit = false;
+      conn.belowLimitStreak = 0;
+      bumpResumeToken(conn);
+      log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${score}${tagNote} < ${limit}, auto-resuming (token=${conn.resumeToken})`);
+      return true;
+    }
+  }
+  return false;
+}
+
+function updatePopcornState(
+  conn,
+  bestPopcorn,
+  needFullScan,
+  limit = popcornLimit,
+  confirmTicks = RESET_CONFIRM_TICKS,
+  options = {},
+) {
+  const parsed = parsePopcornEvalResult(bestPopcorn);
+  if (parsed === null) {
+    if (needFullScan) {
+      conn.popcornScore = null;
+      conn.popcornSource = null;
+      conn.tagPopcornScore = null;
+      conn.dialogPopcornScore = null;
+    }
+    return false;
+  }
+
+  const { tagScore, dialogScore } = parsed;
+  conn.tagPopcornScore = tagScore;
+  conn.dialogPopcornScore = dialogScore;
+  conn.popcornUpdatedAt = Date.now();
+
+  if (dialogScore !== null) {
+    conn.lastDialogCompareScore = dialogScore;
+    const diff = tagScore !== null ? Math.abs(tagScore - dialogScore) : 0;
+    const compareMismatch = tagScore !== null && diff > POPCORN_COMPARE_DIFF_THRESHOLD;
+    const tagOverWhileDialogUnder = tagScore !== null && tagScore >= limit && dialogScore < limit;
+    const tagUnderWhileDialogOver = tagScore !== null && dialogScore >= limit && tagScore < limit;
+
+    if (tagOverWhileDialogUnder || (tagScore !== null && tagScore - dialogScore > POPCORN_COMPARE_DIFF_THRESHOLD)) {
+      conn.staleTagBaseline = tagScore;
+      conn.dialogAtStaleBaseline = dialogScore;
+      conn.staleUnderLimitTag = null;
+    } else if (tagUnderWhileDialogOver) {
+      conn.staleTagBaseline = null;
+      conn.dialogAtStaleBaseline = null;
+      conn.staleUnderLimitTag = tagScore;
+    } else {
+      conn.staleTagBaseline = null;
+      conn.dialogAtStaleBaseline = null;
+      conn.staleUnderLimitTag = null;
+    }
+
+    conn.popcornScore = dialogScore;
+    conn.popcornSource = 'dialog';
+
+    const fastConfirm = Boolean(options.confirmedDialog || compareMismatch || tagOverWhileDialogUnder);
+    const requiredTicks = fastConfirm ? 1 : confirmTicks;
+    const label = compareMismatch
+      ? `dialog, diff=${diff} > ${POPCORN_COMPARE_DIFF_THRESHOLD}`
+      : 'dialog';
+    const changed = applyThresholdTransition(conn, dialogScore, limit, requiredTicks, label);
+    if (!changed && dialogScore < limit && !conn.pausedByLimit && compareMismatch && options.confirmedDialog && options.playingCount === 0) {
+      bumpResumeToken(conn);
+      log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare diff=${diff} > ${POPCORN_COMPARE_DIFF_THRESHOLD} (tag=${tagScore}, dialog=${dialogScore}), resuming playback (token=${conn.resumeToken})`);
+      return true;
+    }
+    return changed;
+  }
+
+  if (conn.staleTagBaseline !== null) {
+    const tagRefreshed = tagScore < limit && (
+      tagScore <= conn.staleTagBaseline - POPCORN_COMPARE_DIFF_THRESHOLD ||
+      (conn.staleTagBaseline >= limit && tagScore < conn.staleTagBaseline)
+    );
+    if (tagRefreshed) {
+      conn.staleTagBaseline = null;
+      conn.dialogAtStaleBaseline = null;
+      log(`[miniapp:${conn.id}] slot=${conn.slot} stale tag refreshed (tag=${tagScore} < ${limit})`);
+    } else {
+      const baseDialog = conn.dialogAtStaleBaseline !== null ? conn.dialogAtStaleBaseline : 0;
+      const estimatedScore = baseDialog + Math.max(0, tagScore - conn.staleTagBaseline);
+      conn.popcornScore = estimatedScore;
+      conn.popcornSource = 'dialog';
+      return applyThresholdTransition(conn, estimatedScore, limit, confirmTicks, 'estimated');
+    }
+  }
+
+  if (conn.staleUnderLimitTag !== null) {
+    const dialogStillOver = conn.lastDialogCompareScore === null || conn.lastDialogCompareScore >= limit;
+    if (tagScore === conn.staleUnderLimitTag && dialogStillOver) {
+      if (conn.lastDialogCompareScore !== null) {
+        conn.popcornScore = conn.lastDialogCompareScore;
+        conn.popcornSource = 'dialog';
+      }
       conn.belowLimitStreak = 0;
       if (!conn.pausedByLimit) {
         conn.pausedByLimit = true;
-        actionNeeded = true;
-        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${conn.popcornScore} >= ${limit}, pausing`);
+        return true;
       }
-    } else if (conn.pausedByLimit) {
-      conn.belowLimitStreak += 1;
-      if (conn.belowLimitStreak >= confirmTicks) {
-        conn.pausedByLimit = false;
-        conn.belowLimitStreak = 0;
-        conn.resumeToken += 1;
-        actionNeeded = true;
-        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn=${conn.popcornScore} < ${limit}, auto-resuming (token=${conn.resumeToken})`);
+      return false;
+    }
+    conn.staleUnderLimitTag = null;
+  }
+
+  conn.popcornScore = tagScore;
+  conn.popcornSource = 'tag';
+  return applyThresholdTransition(conn, tagScore, limit, confirmTicks);
+}
+
+function parsePopcornEvalResult(value) {
+  if (!value || typeof value !== 'object') return null;
+  const rawScore = (typeof value.score === 'number' && Number.isFinite(value.score)) ? Math.floor(value.score) : null;
+  const tagScore = (typeof value.tagScore === 'number' && Number.isFinite(value.tagScore))
+    ? Math.floor(value.tagScore)
+    : (value.source === 'tag' ? rawScore : null);
+  const dialogScore = (typeof value.dialogScore === 'number' && Number.isFinite(value.dialogScore))
+    ? Math.floor(value.dialogScore)
+    : (value.source === 'dialog' ? rawScore : null);
+  if (tagScore === null && dialogScore === null) return null;
+  return {
+    score: dialogScore !== null ? dialogScore : tagScore,
+    source: value.source || (dialogScore !== null ? 'dialog' : 'tag'),
+    tagScore,
+    dialogScore,
+  };
+}
+
+async function readPopcornAcrossContexts(conn, primaryCid) {
+  const expr = readPopcornOnlyExpression();
+  const primary = await conn.evaluate(expr, primaryCid, 1500);
+  let tagScore = null;
+  let dialogScore = null;
+  if (primary.ok) {
+    const parsed = parsePopcornEvalResult(primary.value);
+    if (parsed) {
+      tagScore = parsed.tagScore;
+      dialogScore = parsed.dialogScore;
+    }
+  }
+  if (dialogScore === null) {
+    const extras = Array.from(new Set([...conn.popcornCtx, ...conn.videoCtx, ...conn.knownCtx]))
+      .filter((cid) => cid !== primaryCid);
+    if (extras.length > 0) {
+      const resList = await Promise.all(extras.map((cid) => conn.evaluate(expr, cid, 1200)));
+      for (const r of resList) {
+        if (!r.ok) continue;
+        const parsed = parsePopcornEvalResult(r.value);
+        if (!parsed) continue;
+        if (tagScore === null && parsed.tagScore !== null) tagScore = parsed.tagScore;
+        if (parsed.dialogScore !== null) {
+          dialogScore = parsed.dialogScore;
+          break;
+        }
       }
     }
-  } else if (needFullScan) {
-    conn.popcornScore = null;
-    conn.popcornSource = null;
   }
-  return actionNeeded;
+  if (tagScore === null && dialogScore === null) return null;
+  return { tagScore, dialogScore };
+}
+
+async function probePopcornDialog(conn, tagCid) {
+  if (!conn || conn.ws.readyState !== WebSocket.OPEN || tagCid === null || tagCid === undefined) {
+    return null;
+  }
+  const openRes = await conn.evaluate(openPopcornDialogExpression(), tagCid, 1800);
+  if (!openRes.ok || !openRes.value || !openRes.value.ok) {
+    return null;
+  }
+  const openedByProbe = !openRes.value.alreadyOpen;
+  let sampled = null;
+  try {
+    if (!openedByProbe) {
+      sampled = await readPopcornAcrossContexts(conn, tagCid);
+    } else {
+      await sleep(1000);
+      let prevDialog = null;
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const snap = await readPopcornAcrossContexts(conn, tagCid);
+        if (snap && snap.dialogScore !== null) {
+          sampled = snap;
+          if (prevDialog !== null && prevDialog === snap.dialogScore) {
+            break;
+          }
+          prevDialog = snap.dialogScore;
+        }
+        await sleep(350);
+      }
+    }
+  } finally {
+    if (openedByProbe) {
+      for (let closeTry = 0; closeTry < 2; closeTry++) {
+        const closeRes = await conn.evaluate(closePopcornDialogExpression(), tagCid, 1500);
+        if (!closeRes.ok || !closeRes.value || !closeRes.value.stillOpen) break;
+        await sleep(400);
+      }
+    }
+  }
+  return sampled;
 }
 
 async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
@@ -1172,12 +1483,7 @@ async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
     if (typeof r.value.bgResumed === 'number' && Number.isFinite(r.value.bgResumed)) {
       bgResumed = Math.max(0, Math.floor(r.value.bgResumed));
     }
-    if (r.value.popcorn && typeof r.value.popcorn.score === 'number' && Number.isFinite(r.value.popcorn.score)) {
-      popcorn = {
-        score: Math.floor(r.value.popcorn.score),
-        source: r.value.popcorn.source || 'tag',
-      };
-    }
+    popcorn = parsePopcornEvalResult(r.value.popcorn);
     if (r.value.profile && typeof r.value.profile === 'object') {
       const nickname = typeof r.value.profile.nickname === 'string' ? r.value.profile.nickname.trim() : '';
       const avatarUrl = typeof r.value.profile.avatarUrl === 'string' ? r.value.profile.avatarUrl.trim() : '';
@@ -1194,22 +1500,25 @@ let activeTick = null;
 let queuedTick = null;
 let queuedForce = false;
 
+function resetNonTargetState(conn) {
+  conn.videoCount = 0;
+  conn.playingCount = 0;
+  conn.popcornScore = null;
+  conn.popcornSource = null;
+  conn.tagPopcornScore = null;
+  conn.dialogPopcornScore = null;
+}
+
 async function runTick(force = false) {
   for (const conn of miniapps) {
     if (conn.appid && !isTarget(conn)) {
-      conn.videoCount = 0;
-      conn.playingCount = 0;
-      conn.popcornScore = null;
-      conn.popcornSource = null;
+      resetNonTargetState(conn);
       continue;
     }
     if (!conn.appid) {
       await identifyAppid(conn);
       if (!isTarget(conn)) {
-        conn.videoCount = 0;
-        conn.playingCount = 0;
-        conn.popcornScore = null;
-        conn.popcornSource = null;
+        resetNonTargetState(conn);
         continue;
       }
     }
@@ -1229,8 +1538,11 @@ async function runTick(force = false) {
     let total = 0;
     let totalPlaying = 0;
     let maxAlive = 0;
-    let bestPopcorn = null;
-    let bestPopcornHasVideo = false;
+    let bestTag = null;
+    let bestTagHasVideo = false;
+    let bestTagCid = null;
+    let bestDialog = null;
+    let bestDialogHasVideo = false;
     let foundProfile = null;
     let videoHidden = null;
     let bgResumedTotal = 0;
@@ -1241,9 +1553,16 @@ async function runTick(force = false) {
       if (r.bgResumed > 0) bgResumedTotal += r.bgResumed;
       if (r.popcorn === null) return;
       const hasVideo = r.count > 0;
-      if (bestPopcorn === null || (hasVideo && !bestPopcornHasVideo)) {
-        bestPopcorn = r.popcorn;
-        bestPopcornHasVideo = hasVideo;
+      const parsed = parsePopcornEvalResult(r.popcorn);
+      if (!parsed) return;
+      if (parsed.tagScore !== null && (bestTag === null || (hasVideo && !bestTagHasVideo))) {
+        bestTag = parsed.tagScore;
+        bestTagHasVideo = hasVideo;
+        bestTagCid = r.cid;
+      }
+      if (parsed.dialogScore !== null && (bestDialog === null || (hasVideo && !bestDialogHasVideo))) {
+        bestDialog = parsed.dialogScore;
+        bestDialogHasVideo = hasVideo;
       }
     };
     const results = await Promise.all(contexts.map(async (cid) => {
@@ -1296,7 +1615,44 @@ async function runTick(force = false) {
       }
     }
 
-    if (updatePopcornState(conn, bestPopcorn, needFullScan)) {
+    let confirmedDialog = false;
+    if (bestDialog !== null) {
+      if (bestTag !== null && (conn.lastDialogCompareAt === 0 || now - conn.lastDialogCompareAt >= POPCORN_COMPARE_INTERVAL_MS)) {
+        conn.lastDialogCompareAt = now;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (open): tag=${bestTag}, dialog=${bestDialog}, diff=${Math.abs(bestTag - bestDialog)}`);
+      }
+    } else if (bestTag !== null && total > 0 && bestTagCid !== null) {
+      const dueByTimer = conn.lastDialogCompareAt > 0 && (now - conn.lastDialogCompareAt >= POPCORN_COMPARE_INTERVAL_MS);
+      const dueOnOverLimitStart = conn.lastDialogCompareAt === 0 && (bestTag >= popcornLimit || conn.pausedByLimit);
+      if (conn.lastDialogCompareAt === 0 && !dueOnOverLimitStart) {
+        conn.lastDialogCompareAt = now;
+      } else if (dueByTimer || dueOnOverLimitStart) {
+        const probed = await probePopcornDialog(conn, bestTagCid);
+        const probedAt = Date.now();
+        if (probed && probed.dialogScore !== null) {
+          confirmedDialog = true;
+          conn.lastDialogCompareAt = probedAt;
+          if (probed.tagScore !== null) bestTag = probed.tagScore;
+          bestDialog = probed.dialogScore;
+          const cmpDiff = bestTag !== null ? Math.abs(bestTag - bestDialog) : 0;
+          log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (30m): tag=${bestTag}, dialog=${bestDialog}, diff=${cmpDiff}`);
+        } else {
+          conn.lastDialogCompareAt = probedAt - POPCORN_COMPARE_INTERVAL_MS + 60000;
+        }
+      }
+    }
+
+    let bestPopcorn = null;
+    if (bestDialog !== null || bestTag !== null) {
+      bestPopcorn = {
+        score: bestDialog !== null ? bestDialog : bestTag,
+        source: bestDialog !== null ? 'dialog' : 'tag',
+        tagScore: bestTag,
+        dialogScore: bestDialog,
+      };
+    }
+
+    if (updatePopcornState(conn, bestPopcorn, needFullScan, popcornLimit, RESET_CONFIRM_TICKS, { confirmedDialog, playingCount: conn.playingCount })) {
       const actionContexts = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
       if (actionContexts.length > 0) {
         const after = await Promise.all(actionContexts.map((cid) => evaluateAgent(conn, cid)));
@@ -1369,6 +1725,9 @@ function windowSnapshots() {
     playing: c.playingCount || 0,
     popcorn: c.popcornScore,
     popcornSource: c.popcornSource,
+    tagPopcorn: c.tagPopcornScore,
+    dialogPopcorn: c.lastDialogCompareScore,
+    lastCompareAt: c.lastDialogCompareAt || null,
     pausedByLimit: !!c.pausedByLimit,
     userNickname: c.userNickname || null,
     userAvatarUrl: c.userAvatarUrl || null,
@@ -1614,9 +1973,15 @@ module.exports = {
   BRIDGE_VERSION,
   DEFAULT_POPCORN_LIMIT,
   RESET_CONFIRM_TICKS,
+  POPCORN_COMPARE_INTERVAL_MS,
+  POPCORN_COMPARE_DIFF_THRESHOLD,
   clampPopcornLimit,
   MiniappConnection,
   agentExpression,
+  readPopcornOnlyExpression,
+  openPopcornDialogExpression,
+  closePopcornDialogExpression,
+  probePopcornDialog,
   assignTargetSlot,
   updatePopcornState,
   windowSnapshots,
