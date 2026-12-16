@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 19;
+const BRIDGE_VERSION = 20;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -24,6 +24,9 @@ const SYNC_INTERVAL_MAX = 1440;
 const POPCORN_COMPARE_INTERVAL_MS = DEFAULT_SYNC_INTERVAL_MINUTES * 60 * 1000;
 const POPCORN_COMPARE_DIFF_THRESHOLD = 1000;
 const KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000;
+const SYNC_PULSE_PLAY_MS = 2500;
+const SYNC_PULSE_PLAY_MAX_MS = 5000;
+const SYNC_PULSE_WAIT_MS = 4000;
 const SYNC_PLAY_FLUSH_MS = 65 * 1000;
 const SYNC_PLAY_TIMEOUT_MS = 90 * 1000;
 const SYNC_PLAY_SETTLE_MS = 1200;
@@ -1533,6 +1536,7 @@ async function drainAndLogNetEvents(conn) {
         if (ev.phase === 'req') { sc.sawBbsReq = true; sc.lastReqAt = Date.now(); }
         if (ev.phase === 'res') {
           sc.sawBbsRes = true;
+          if (!sc.bbsResAt) sc.bbsResAt = Date.now();
           if (ev.res) {
             if (typeof ev.res.totalPopcorn === 'number') sc.bbsTotalPopcorn = ev.res.totalPopcorn;
             if (ev.res.nowDate) sc.bbsNowDate = ev.res.nowDate;
@@ -2052,17 +2056,18 @@ async function runTick(force = false) {
       } else {
         const sc = conn.syncPlayCheck;
         const nowCheck = Date.now();
-        const elapsed = nowCheck - sc.startedAt;
+        const phaseElapsed = nowCheck - sc.phaseStartedAt;
         if (!sc.readyAt && sc.sawViewingReq && sc.sawBbsReq && sc.lastReqAt && (nowCheck - sc.lastReqAt >= 5000)) {
+          sc.readyAt = nowCheck;
+        }
+        if (!sc.readyAt && sc.sawBbsRes && sc.bbsResAt && (nowCheck - sc.bbsResAt >= 2000)) {
           sc.readyAt = nowCheck;
         }
         const settled = sc.readyAt > 0 && (nowCheck - sc.readyAt >= SYNC_PLAY_SETTLE_MS);
         const maxWait = conn.netHookInstalled ? SYNC_PLAY_TIMEOUT_MS : 70000;
-        const timedOut = elapsed >= maxWait;
-        const readyToFlush = conn.netHookInstalled && !sc.flushing && !sc.readyAt &&
-          ((elapsed >= SYNC_PLAY_FLUSH_MS && !sc.sawViewingReq && !sc.sawBbsReq) ||
-           elapsed >= SYNC_PLAY_FLUSH_MS + 10000);
+        const timedOut = sc.phase === 'playing' && (phaseElapsed >= maxWait);
         if (settled || timedOut) {
+          const finishedPhase = sc.phase;
           conn.syncPlayCheck = null;
           conn.lastDialogCompareAt = nowCheck;
           if (sc.bbsTotalPopcorn !== null && sc.bbsTotalPopcorn < popcornLimit) {
@@ -2079,23 +2084,55 @@ async function runTick(force = false) {
               RESET_CONFIRM_TICKS,
               { confirmedDialog: true, playingCount: conn.playingCount },
             );
-            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play server total=${sc.bbsTotalPopcorn} < ${popcornLimit} (date=${sc.bbsNowDate || '-'}), continuing playback`);
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play server total=${sc.bbsTotalPopcorn} < ${popcornLimit} (phase=${finishedPhase}, date=${sc.bbsNowDate || '-'}), continuing playback`);
           } else if (settled) {
-            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play done (viewing=${sc.sawViewingRes}, bbs=${sc.sawBbsRes}, total=${sc.bbsTotalPopcorn}, date=${sc.bbsNowDate || '-'}, ok=${sc.bbsOk}), restoring pause`);
+            const skippedMsg = finishedPhase !== 'playing' ? 'skipped temp-play, ' : '';
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play done (${skippedMsg}phase=${finishedPhase}, viewing=${sc.sawViewingRes}, bbs=${sc.sawBbsRes}, total=${sc.bbsTotalPopcorn}, date=${sc.bbsNowDate || '-'}, ok=${sc.bbsOk}), restoring pause`);
           } else {
-            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play timeout after ${elapsed}ms (viewingReq=${sc.sawViewingReq}, viewingRes=${sc.sawViewingRes}, bbsReq=${sc.sawBbsReq}, bbsRes=${sc.sawBbsRes}), restoring pause`);
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play timeout after ${phaseElapsed}ms (viewingReq=${sc.sawViewingReq}, viewingRes=${sc.sawViewingRes}, bbsReq=${sc.sawBbsReq}, bbsRes=${sc.sawBbsRes}), restoring pause`);
           }
           actionNeeded = true;
-        } else if (readyToFlush) {
-          sc.flushing = true;
-          sc.flushedAt = nowCheck;
-          actionNeeded = true;
-          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play flushing report via pause (elapsed=${elapsed}ms)`);
+        } else if (sc.phase === 'pulse-play') {
+          if (conn.playingCount > 0 && !sc.pulsePlayingSince) {
+            sc.pulsePlayingSince = nowCheck;
+          }
+          const playedEnough = sc.pulsePlayingSince > 0 && (nowCheck - sc.pulsePlayingSince >= SYNC_PULSE_PLAY_MS);
+          if (playedEnough || phaseElapsed >= SYNC_PULSE_PLAY_MAX_MS) {
+            sc.phase = 'pulse-pause';
+            sc.phaseStartedAt = nowCheck;
+            sc.flushing = true;
+            actionNeeded = true;
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play pre-pause (checking for report packet)`);
+          }
+        } else if (sc.phase === 'pulse-pause') {
+          const waitLimit = (sc.sawViewingReq || sc.sawBbsReq) ? (SYNC_PULSE_WAIT_MS + 2500) : SYNC_PULSE_WAIT_MS;
+          if (phaseElapsed >= waitLimit) {
+            sc.phase = 'playing';
+            sc.flushing = false;
+            sc.phaseStartedAt = nowCheck;
+            bumpResumeToken(conn);
+            actionNeeded = true;
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play pre-pause had no report, starting temp playback`);
+          }
+        } else if (sc.phase === 'playing') {
+          const readyToFlush = conn.netHookInstalled && !sc.flushing && !sc.readyAt &&
+            ((phaseElapsed >= SYNC_PLAY_FLUSH_MS && !sc.sawViewingReq && !sc.sawBbsReq) ||
+             phaseElapsed >= SYNC_PLAY_FLUSH_MS + 10000);
+          if (readyToFlush) {
+            sc.flushing = true;
+            sc.flushedAt = nowCheck;
+            actionNeeded = true;
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play flushing report via pause (elapsed=${phaseElapsed}ms)`);
+          }
         }
       }
     } else if (ranPeriodicCompare && conn.pausedByLimit && total > 0) {
+      const startPhase = conn.netHookInstalled ? 'pulse-play' : 'playing';
       conn.syncPlayCheck = {
+        phase: startPhase,
         startedAt: Date.now(),
+        phaseStartedAt: Date.now(),
+        pulsePlayingSince: 0,
         flushing: false,
         flushedAt: 0,
         sawViewingReq: false,
@@ -2105,12 +2142,13 @@ async function runTick(force = false) {
         bbsTotalPopcorn: null,
         bbsNowDate: null,
         bbsOk: null,
+        bbsResAt: 0,
         lastReqAt: 0,
         readyAt: 0,
       };
       bumpResumeToken(conn);
       actionNeeded = true;
-      log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play started (pausedByLimit=true, playing until reportviewingduration + reportbbstaskstatus)`);
+      log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play started (phase=${startPhase}, pausedByLimit=true)`);
     }
 
     if (actionNeeded) {
@@ -2504,6 +2542,9 @@ module.exports = {
   POPCORN_COMPARE_INTERVAL_MS,
   POPCORN_COMPARE_DIFF_THRESHOLD,
   KEEPALIVE_INTERVAL_MS,
+  SYNC_PULSE_PLAY_MS,
+  SYNC_PULSE_PLAY_MAX_MS,
+  SYNC_PULSE_WAIT_MS,
   SYNC_PLAY_FLUSH_MS,
   SYNC_PLAY_TIMEOUT_MS,
   clampPopcornLimit,
