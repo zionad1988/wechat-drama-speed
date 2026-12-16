@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 16;
+const BRIDGE_VERSION = 19;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -18,8 +18,15 @@ const DEFAULT_LOOP = true;
 const DEFAULT_MUTE = true;
 const DEFAULT_POPCORN_LIMIT = 38000;
 const RESET_CONFIRM_TICKS = 2;
-const POPCORN_COMPARE_INTERVAL_MS = 30 * 60 * 1000;
+const DEFAULT_SYNC_INTERVAL_MINUTES = 30;
+const SYNC_INTERVAL_MIN = 1;
+const SYNC_INTERVAL_MAX = 1440;
+const POPCORN_COMPARE_INTERVAL_MS = DEFAULT_SYNC_INTERVAL_MINUTES * 60 * 1000;
 const POPCORN_COMPARE_DIFF_THRESHOLD = 1000;
+const KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000;
+const SYNC_PLAY_FLUSH_MS = 65 * 1000;
+const SYNC_PLAY_TIMEOUT_MS = 90 * 1000;
+const SYNC_PLAY_SETTLE_MS = 1200;
 
 function firstDefined() {
   for (let i = 0; i < arguments.length; i++) {
@@ -36,6 +43,14 @@ function clampPopcornLimit(raw) {
   return v;
 }
 
+function clampSyncInterval(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  const v = Math.floor(n);
+  if (v < SYNC_INTERVAL_MIN || v > SYNC_INTERVAL_MAX) return null;
+  return v;
+}
+
 let desiredRate = Number.isFinite(Number(process.env.GB_INIT_RATE))
   ? Math.round(Math.min(MAX_RATE, Math.max(MIN_RATE, Number(process.env.GB_INIT_RATE))) * 10000) / 10000
   : DEFAULT_RATE;
@@ -45,6 +60,13 @@ let popcornLimit = firstDefined(
   clampPopcornLimit(firstDefined(process.env.GB_INIT_POPCORN_LIMIT, process.env.GB_POPCORN_LIMIT)),
   DEFAULT_POPCORN_LIMIT,
 );
+let syncIntervalMinutes = firstDefined(
+  clampSyncInterval(process.env.GB_INIT_SYNC_INTERVAL_MINUTES),
+  DEFAULT_SYNC_INTERVAL_MINUTES,
+);
+function syncIntervalMs() {
+  return syncIntervalMinutes * 60 * 1000;
+}
 let outerSeq = 0;
 let cdpIdSeq = 100000;
 let connSeq = 0;
@@ -99,6 +121,15 @@ class MiniappConnection {
     this.maxContextId = 12;
     this.appid = null;
     this.appidCheckedAt = 0;
+    this.mainCtx = null;
+    this.appServiceCtx = null;
+    this.serviceCtxCheckedAt = 0;
+    this.netHookInstalled = false;
+    this.netEventSeq = 0;
+    this.lastKeepAliveAt = 0;
+    this.lastKeepAliveOk = null;
+    this.syncPlayCheck = null;
+    this.pendingBbsReport = null;
     this.videoCount = 0;
     this.playingCount = 0;
     this.popcornScore = null;
@@ -205,6 +236,13 @@ function onMiniappMessage(conn, data) {
       conn.knownCtx.delete(cid);
       conn.videoCtx.delete(cid);
       conn.popcornCtx.delete(cid);
+      if (cid === conn.mainCtx) {
+        conn.mainCtx = null;
+        conn.netHookInstalled = false;
+      }
+      if (cid === conn.appServiceCtx) {
+        conn.appServiceCtx = null;
+      }
     }
     for (const client of externalCdpClients) {
       if (client.readyState === WebSocket.OPEN) client.send(payload);
@@ -1219,6 +1257,321 @@ async function identifyAppid(conn) {
   return null;
 }
 
+function serviceContextProbeExpression() {
+  return `(function(){
+    if (typeof document !== 'undefined') return null;
+    return {
+      isMain: typeof isMainContext !== 'undefined' && isMainContext === true &&
+        typeof WeixinJSBridge !== 'undefined' && typeof WeixinJSBridge.invoke === 'function',
+      isApp: typeof wx !== 'undefined' && typeof wx.checkSession === 'function'
+    };
+  })()`;
+}
+
+function installNetMonitorExpression() {
+  return `(function(){
+    if (typeof WeixinJSBridge === 'undefined' || typeof WeixinJSBridge.invoke !== 'function') {
+      return { ok: false, reason: 'no-bridge' };
+    }
+    var S = globalThis.__GB_NET_MON__;
+    if (S && S.ver === 1 && S.hooked) {
+      return { ok: true, already: true };
+    }
+    var origInv = (S && S.origInv) || WeixinJSBridge.invoke;
+    S = globalThis.__GB_NET_MON__ = {
+      ver: 1,
+      hooked: true,
+      origInv: origInv,
+      seq: (S && S.seq) || 0,
+      events: []
+    };
+    function tryJson(raw) {
+      if (!raw) return null;
+      if (typeof raw === 'object') return raw;
+      try { return JSON.parse(String(raw)); } catch (e) { return null; }
+    }
+    function pushEv(item) {
+      item.seq = ++S.seq;
+      S.events.push(item);
+      if (S.events.length > 60) S.events.splice(0, S.events.length - 60);
+    }
+    WeixinJSBridge.invoke = function(api, params, cb, extra) {
+      var kind = null;
+      var reqSummary = null;
+      if (api === 'operateWXData' && params && params.data && params.data.api_name === 'webapi_wxahotdrama' &&
+          params.data.data && typeof params.data.data.query_string === 'string') {
+        var qs = params.data.data.query_string;
+        if (qs.indexOf('action=reportviewingduration') !== -1) kind = 'reportviewingduration';
+        else if (qs.indexOf('action=reportbbstaskstatus') !== -1) kind = 'reportbbstaskstatus';
+        if (kind) {
+          var pd = tryJson(params.data.data.post_data) || {};
+          if (kind === 'reportviewingduration') {
+            reqSummary = {
+              dramaId: pd.drama_id || null,
+              duration: pd.duration !== undefined ? pd.duration : null,
+              hotLaunch: pd.hot_launch_duration !== undefined ? pd.hot_launch_duration : null,
+              ts: pd.now_timestamp || null
+            };
+          } else {
+            var code = pd.bbs_auth_code ? String(pd.bbs_auth_code) : '';
+            reqSummary = {
+              dramaId: pd.drama_id || null,
+              showPopcorn: pd.show_total_popcorn !== undefined ? pd.show_total_popcorn : null,
+              watchThis: pd.watch_all_this_time !== undefined ? pd.watch_all_this_time : null,
+              watchDay: pd.watch_all_day_time !== undefined ? pd.watch_all_day_time : null,
+              ts: pd.now_timestamp || null,
+              hasAuth: code.length > 0,
+              authPrefix: code ? code.slice(0, 12) : ''
+            };
+          }
+          pushEv({ phase: 'req', kind: kind, at: Date.now(), req: reqSummary });
+        }
+      }
+      var wrappedCb = cb;
+      if (kind && typeof cb === 'function') {
+        wrappedCb = function(res) {
+          try {
+            var resObj = res || {};
+            var outer = resObj.data || {};
+            var inner = tryJson(outer.data);
+            var resSummary = {
+              errMsg: resObj.errMsg || null,
+              errno: resObj.errno !== undefined ? resObj.errno : null,
+              errNo: outer.err_no !== undefined ? outer.err_no : null
+            };
+            if (kind === 'reportbbstaskstatus') {
+              var rules = inner && inner.popcorn_rules;
+              resSummary.errorMessage = inner && inner.error_message !== undefined ? inner.error_message : null;
+              resSummary.ret = inner && inner.ret !== undefined ? inner.ret : null;
+              resSummary.errcode = inner && inner.errcode !== undefined ? inner.errcode : null;
+              resSummary.totalPopcorn = (inner && typeof inner.total_popcorn === 'number') ? Math.floor(inner.total_popcorn) : null;
+              resSummary.watchAllTime = (inner && typeof inner.watch_all_time === 'number') ? Math.floor(inner.watch_all_time) : null;
+              resSummary.nowDate = rules && rules.now_date ? String(rules.now_date) : null;
+              resSummary.rulesLen = (rules && Array.isArray(rules.total_popcorn_second)) ? rules.total_popcorn_second.length : null;
+              if (!inner || resSummary.errorMessage !== 'OK' || resSummary.errNo !== 0) {
+                resSummary.raw = outer && outer.data ? String(outer.data).slice(0, 300) : String(resObj.errMsg || '');
+              }
+            } else {
+              resSummary.raw = outer && outer.data !== undefined ? String(outer.data).slice(0, 200) : null;
+            }
+            pushEv({ phase: 'res', kind: kind, at: Date.now(), res: resSummary });
+          } catch (e) {}
+          return cb.apply(this, arguments);
+        };
+      }
+      return origInv.call(this, api, params, wrappedCb, extra);
+    };
+    return { ok: true, already: false };
+  })()`;
+}
+
+function drainNetEventsExpression(afterSeq = 0) {
+  const s = Number(afterSeq) || 0;
+  return `(function(){
+    var S = globalThis.__GB_NET_MON__;
+    if (!S || !Array.isArray(S.events)) return { hooked: false, events: [] };
+    var out = [];
+    for (var i = 0; i < S.events.length; i++) {
+      if (S.events[i].seq > ${s}) out.push(S.events[i]);
+    }
+    S.events = [];
+    return { hooked: !!S.hooked, events: out };
+  })()`;
+}
+
+function keepAliveExpression() {
+  return `(function(){
+    return new Promise(function(resolve){
+      if (typeof wx === 'undefined' || typeof wx.checkSession !== 'function') {
+        resolve({ ok: false, action: 'none', reason: 'no-wx' });
+        return;
+      }
+      var settled = false;
+      var finish = function(out) {
+        if (!settled) { settled = true; resolve(out); }
+      };
+      setTimeout(function(){ finish({ ok: false, action: 'checkSession', err: 'timeout' }); }, 2000);
+      try {
+        wx.checkSession({
+          success: function(res) {
+            finish({ ok: true, action: 'checkSession', errMsg: (res && res.errMsg) || 'checkSession:ok' });
+          },
+          fail: function(err) {
+            var checkErr = (err && err.errMsg) || String(err || 'fail');
+            if (typeof wx.login !== 'function') {
+              finish({ ok: false, action: 'checkSession', err: checkErr });
+              return;
+            }
+            wx.login({
+              success: function(lres) {
+                finish({
+                  ok: true,
+                  action: 'relogin',
+                  checkErr: checkErr,
+                  hasCode: !!(lres && lres.code),
+                  errMsg: (lres && lres.errMsg) || 'login:ok'
+                });
+              },
+              fail: function(lerr) {
+                finish({
+                  ok: false,
+                  action: 'relogin',
+                  checkErr: checkErr,
+                  err: (lerr && lerr.errMsg) || String(lerr || 'fail')
+                });
+              }
+            });
+          }
+        });
+      } catch (e) {
+        finish({ ok: false, action: 'checkSession', err: String(e) });
+      }
+    });
+  })()`;
+}
+
+async function identifyServiceContexts(conn) {
+  if (conn.mainCtx !== null && conn.appServiceCtx !== null) return;
+  const now = Date.now();
+  if (now - conn.serviceCtxCheckedAt < 3000) return;
+  conn.serviceCtxCheckedAt = now;
+  const candidates = new Set([3, 4, 2, 1, 5, 6, 7, 8, ...conn.knownCtx]);
+  const probeExpr = serviceContextProbeExpression();
+  const results = await Promise.all(Array.from(candidates).map(async (cid) => {
+    const r = await conn.evaluate(probeExpr, cid, 900);
+    return { cid, r };
+  }));
+  for (const { cid, r } of results) {
+    if (!r.ok) continue;
+    conn.knownCtx.add(cid);
+    if (!r.value || typeof r.value !== 'object') continue;
+    if (r.value.isMain && conn.mainCtx === null) {
+      conn.mainCtx = cid;
+    }
+    if (r.value.isApp && conn.appServiceCtx === null) {
+      conn.appServiceCtx = cid;
+    }
+  }
+}
+
+async function ensureNetMonitor(conn) {
+  if (conn.mainCtx === null || conn.netHookInstalled) return conn.netHookInstalled;
+  const r = await conn.evaluate(installNetMonitorExpression(), conn.mainCtx, 1200);
+  if (r.ok && r.value && r.value.ok) {
+    conn.netHookInstalled = true;
+    if (!r.value.already) {
+      log(`[miniapp:${conn.id}] slot=${conn.slot} net monitor installed (ctx=${conn.mainCtx})`);
+    }
+  } else if (r.error && r.error.includes('Cannot find context')) {
+    conn.mainCtx = null;
+    conn.netHookInstalled = false;
+  }
+  return conn.netHookInstalled;
+}
+
+function logNetEvent(conn, ev) {
+  if (!ev || !ev.kind) return;
+  if (ev.kind === 'reportviewingduration') {
+    if (ev.phase === 'req') {
+      const q = ev.req || {};
+      log(`[miniapp:${conn.id}] slot=${conn.slot} net reportviewingduration req drama=${q.dramaId || '-'} duration=${q.duration} hotLaunch=${q.hotLaunch}`);
+    } else if (ev.phase === 'res') {
+      const rs = ev.res || {};
+      log(`[miniapp:${conn.id}] slot=${conn.slot} net reportviewingduration res errNo=${rs.errNo} errMsg=${rs.errMsg || '-'} body=${rs.raw || '-'}`);
+    }
+    return;
+  }
+  if (ev.kind === 'reportbbstaskstatus') {
+    if (ev.phase === 'req') {
+      const q = ev.req || {};
+      log(`[miniapp:${conn.id}] slot=${conn.slot} net reportbbstaskstatus req drama=${q.dramaId || '-'} show=${q.showPopcorn} watchThis=${q.watchThis} watchDay=${q.watchDay} auth=${q.hasAuth ? q.authPrefix : 'none'}`);
+    } else if (ev.phase === 'res') {
+      const rs = ev.res || {};
+      const errExtra = rs.raw ? ` raw=${rs.raw}` : '';
+      log(`[miniapp:${conn.id}] slot=${conn.slot} net reportbbstaskstatus res errNo=${rs.errNo} errMsg=${rs.errMsg || '-'} msg=${rs.errorMessage || '-'} total=${rs.totalPopcorn} watchAll=${rs.watchAllTime} date=${rs.nowDate || '-'} rules=${rs.rulesLen}${errExtra}`);
+    }
+  }
+}
+
+async function drainAndLogNetEvents(conn) {
+  if (conn.mainCtx === null || !conn.netHookInstalled) return;
+  const r = await conn.evaluate(drainNetEventsExpression(conn.netEventSeq), conn.mainCtx, 1200);
+  if (!r.ok) {
+    if (r.error && r.error.includes('Cannot find context')) {
+      conn.mainCtx = null;
+      conn.netHookInstalled = false;
+    }
+    return;
+  }
+  if (!r.value || !r.value.hooked) {
+    conn.netHookInstalled = false;
+    return;
+  }
+  const events = Array.isArray(r.value.events) ? r.value.events : [];
+  for (const ev of events) {
+    if (typeof ev.seq === 'number' && ev.seq > conn.netEventSeq) {
+      conn.netEventSeq = ev.seq;
+    }
+    logNetEvent(conn, ev);
+    if (ev.kind === 'reportbbstaskstatus' && ev.phase === 'res' && ev.res) {
+      const bbsOk = ev.res.errNo === 0 && ev.res.errorMessage === 'OK';
+      if (bbsOk && typeof ev.res.totalPopcorn === 'number') {
+        conn.pendingBbsReport = {
+          totalPopcorn: ev.res.totalPopcorn,
+          nowDate: ev.res.nowDate || null,
+          ok: true,
+          at: ev.at || Date.now(),
+        };
+      }
+    }
+    const sc = conn.syncPlayCheck;
+    if (sc && typeof ev.at === 'number' && ev.at >= sc.startedAt) {
+      if (ev.kind === 'reportviewingduration') {
+        if (ev.phase === 'req') { sc.sawViewingReq = true; sc.lastReqAt = Date.now(); }
+        if (ev.phase === 'res') sc.sawViewingRes = true;
+      } else if (ev.kind === 'reportbbstaskstatus') {
+        if (ev.phase === 'req') { sc.sawBbsReq = true; sc.lastReqAt = Date.now(); }
+        if (ev.phase === 'res') {
+          sc.sawBbsRes = true;
+          if (ev.res) {
+            if (typeof ev.res.totalPopcorn === 'number') sc.bbsTotalPopcorn = ev.res.totalPopcorn;
+            if (ev.res.nowDate) sc.bbsNowDate = ev.res.nowDate;
+            sc.bbsOk = ev.res.errNo === 0 && ev.res.errorMessage === 'OK';
+          }
+        }
+      }
+      if (!sc.readyAt && sc.sawViewingRes && sc.sawBbsRes) {
+        sc.readyAt = Date.now();
+      }
+    }
+  }
+}
+
+async function runKeepAlive(conn, forceLog = false) {
+  if (conn.appServiceCtx === null) return null;
+  conn.lastKeepAliveAt = Date.now();
+  const r = await conn.evaluate(keepAliveExpression(), conn.appServiceCtx, 2500);
+  if (!r.ok) {
+    if (r.error && r.error.includes('Cannot find context')) {
+      conn.appServiceCtx = null;
+    }
+    return null;
+  }
+  const val = r.value || {};
+  const ok = !!val.ok;
+  const changed = conn.lastKeepAliveOk === null || conn.lastKeepAliveOk !== ok || val.action === 'relogin';
+  conn.lastKeepAliveOk = ok;
+  if (forceLog || changed || !ok) {
+    if (ok) {
+      const extra = val.action === 'relogin' ? ` checkErr=${val.checkErr} hasCode=${val.hasCode}` : '';
+      log(`[miniapp:${conn.id}] slot=${conn.slot} keepalive ${val.action} ok (${val.errMsg || '-'})${extra}`);
+    } else {
+      log(`[miniapp:${conn.id}] slot=${conn.slot} keepalive ${val.action || 'checkSession'} failed (${val.err || val.reason || 'unknown'})`);
+    }
+  }
+  return val;
+}
+
 function isTarget(conn) {
   return conn.appid === TARGET_APPID;
 }
@@ -1453,8 +1806,9 @@ async function probePopcornDialog(conn, tagCid) {
 }
 
 async function evaluateAgent(conn, contextId, timeoutMs = 1800) {
+  const forcePause = Boolean(conn.pausedByLimit && (!conn.syncPlayCheck || conn.syncPlayCheck.flushing));
   const r = await conn.evaluate(
-    agentExpression(desiredRate, desiredLoop, desiredMute, conn.pausedByLimit, conn.resumeToken, conn.reloadToken),
+    agentExpression(desiredRate, desiredLoop, desiredMute, forcePause, conn.resumeToken, conn.reloadToken),
     contextId,
     timeoutMs,
   );
@@ -1525,6 +1879,10 @@ async function runTick(force = false) {
     assignTargetSlot(conn);
 
     const now = Date.now();
+    await identifyServiceContexts(conn);
+    await ensureNetMonitor(conn);
+    await drainAndLogNetEvents(conn);
+
     let contexts = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
     const needFullScan = force || contexts.length === 0 || now - conn.lastFullScan > 8000;
     if (needFullScan) {
@@ -1615,30 +1973,56 @@ async function runTick(force = false) {
       }
     }
 
+    const intervalMs = syncIntervalMs();
+    const keepAliveMs = Math.min(KEEPALIVE_INTERVAL_MS, intervalMs);
     let confirmedDialog = false;
+    let ranPeriodicCompare = false;
     if (bestDialog !== null) {
-      if (bestTag !== null && (conn.lastDialogCompareAt === 0 || now - conn.lastDialogCompareAt >= POPCORN_COMPARE_INTERVAL_MS)) {
+      if (bestTag !== null && (conn.lastDialogCompareAt === 0 || now - conn.lastDialogCompareAt >= intervalMs)) {
         conn.lastDialogCompareAt = now;
-        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (open): tag=${bestTag}, dialog=${bestDialog}, diff=${Math.abs(bestTag - bestDialog)}`);
+        ranPeriodicCompare = true;
+        await runKeepAlive(conn, true);
+        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m, open): tag=${bestTag}, dialog=${bestDialog}, diff=${Math.abs(bestTag - bestDialog)}`);
       }
     } else if (bestTag !== null && total > 0 && bestTagCid !== null) {
-      const dueByTimer = conn.lastDialogCompareAt > 0 && (now - conn.lastDialogCompareAt >= POPCORN_COMPARE_INTERVAL_MS);
+      const dueByTimer = conn.lastDialogCompareAt > 0 && (now - conn.lastDialogCompareAt >= intervalMs);
       const dueOnOverLimitStart = conn.lastDialogCompareAt === 0 && (bestTag >= popcornLimit || conn.pausedByLimit);
       if (conn.lastDialogCompareAt === 0 && !dueOnOverLimitStart) {
         conn.lastDialogCompareAt = now;
-      } else if (dueByTimer || dueOnOverLimitStart) {
+        await runKeepAlive(conn, false);
+      } else if ((dueByTimer || dueOnOverLimitStart) && !conn.syncPlayCheck) {
+        await runKeepAlive(conn, true);
         const probed = await probePopcornDialog(conn, bestTagCid);
         const probedAt = Date.now();
         if (probed && probed.dialogScore !== null) {
+          ranPeriodicCompare = true;
           confirmedDialog = true;
           conn.lastDialogCompareAt = probedAt;
           if (probed.tagScore !== null) bestTag = probed.tagScore;
           bestDialog = probed.dialogScore;
           const cmpDiff = bestTag !== null ? Math.abs(bestTag - bestDialog) : 0;
-          log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (30m): tag=${bestTag}, dialog=${bestDialog}, diff=${cmpDiff}`);
+          log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m): tag=${bestTag}, dialog=${bestDialog}, diff=${cmpDiff}`);
         } else {
-          conn.lastDialogCompareAt = probedAt - POPCORN_COMPARE_INTERVAL_MS + 60000;
+          const retryDelay = Math.min(60000, intervalMs);
+          conn.lastDialogCompareAt = probedAt - intervalMs + retryDelay;
         }
+      }
+    }
+    if (!ranPeriodicCompare && now - conn.lastKeepAliveAt >= keepAliveMs) {
+      await runKeepAlive(conn, false);
+    }
+
+    const pendingBbs = conn.pendingBbsReport;
+    conn.pendingBbsReport = null;
+    if (!conn.syncPlayCheck && pendingBbs && pendingBbs.ok && bestDialog === null) {
+      const serverUnderWhilePaused = pendingBbs.totalPopcorn < popcornLimit &&
+        (conn.pausedByLimit || (bestTag !== null && bestTag >= popcornLimit));
+      const serverOverWhileUnder = pendingBbs.totalPopcorn >= popcornLimit &&
+        !conn.pausedByLimit && (bestTag === null || bestTag < popcornLimit);
+      if (serverUnderWhilePaused || serverOverWhileUnder) {
+        bestDialog = pendingBbs.totalPopcorn;
+        confirmedDialog = true;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} reportbbstaskstatus sync total=${pendingBbs.totalPopcorn} (date=${pendingBbs.nowDate || '-'}, tag=${bestTag})`);
       }
     }
 
@@ -1652,7 +2036,84 @@ async function runTick(force = false) {
       };
     }
 
-    if (updatePopcornState(conn, bestPopcorn, needFullScan, popcornLimit, RESET_CONFIRM_TICKS, { confirmedDialog, playingCount: conn.playingCount })) {
+    let actionNeeded = updatePopcornState(
+      conn,
+      bestPopcorn,
+      needFullScan,
+      popcornLimit,
+      RESET_CONFIRM_TICKS,
+      { confirmedDialog, playingCount: conn.playingCount },
+    );
+
+    if (conn.syncPlayCheck) {
+      if (!conn.pausedByLimit) {
+        log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play cleared (score below limit)`);
+        conn.syncPlayCheck = null;
+      } else {
+        const sc = conn.syncPlayCheck;
+        const nowCheck = Date.now();
+        const elapsed = nowCheck - sc.startedAt;
+        if (!sc.readyAt && sc.sawViewingReq && sc.sawBbsReq && sc.lastReqAt && (nowCheck - sc.lastReqAt >= 5000)) {
+          sc.readyAt = nowCheck;
+        }
+        const settled = sc.readyAt > 0 && (nowCheck - sc.readyAt >= SYNC_PLAY_SETTLE_MS);
+        const maxWait = conn.netHookInstalled ? SYNC_PLAY_TIMEOUT_MS : 70000;
+        const timedOut = elapsed >= maxWait;
+        const readyToFlush = conn.netHookInstalled && !sc.flushing && !sc.readyAt &&
+          ((elapsed >= SYNC_PLAY_FLUSH_MS && !sc.sawViewingReq && !sc.sawBbsReq) ||
+           elapsed >= SYNC_PLAY_FLUSH_MS + 10000);
+        if (settled || timedOut) {
+          conn.syncPlayCheck = null;
+          conn.lastDialogCompareAt = nowCheck;
+          if (sc.bbsTotalPopcorn !== null && sc.bbsTotalPopcorn < popcornLimit) {
+            updatePopcornState(
+              conn,
+              {
+                score: sc.bbsTotalPopcorn,
+                source: 'dialog',
+                tagScore: bestTag,
+                dialogScore: sc.bbsTotalPopcorn,
+              },
+              false,
+              popcornLimit,
+              RESET_CONFIRM_TICKS,
+              { confirmedDialog: true, playingCount: conn.playingCount },
+            );
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play server total=${sc.bbsTotalPopcorn} < ${popcornLimit} (date=${sc.bbsNowDate || '-'}), continuing playback`);
+          } else if (settled) {
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play done (viewing=${sc.sawViewingRes}, bbs=${sc.sawBbsRes}, total=${sc.bbsTotalPopcorn}, date=${sc.bbsNowDate || '-'}, ok=${sc.bbsOk}), restoring pause`);
+          } else {
+            log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play timeout after ${elapsed}ms (viewingReq=${sc.sawViewingReq}, viewingRes=${sc.sawViewingRes}, bbsReq=${sc.sawBbsReq}, bbsRes=${sc.sawBbsRes}), restoring pause`);
+          }
+          actionNeeded = true;
+        } else if (readyToFlush) {
+          sc.flushing = true;
+          sc.flushedAt = nowCheck;
+          actionNeeded = true;
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play flushing report via pause (elapsed=${elapsed}ms)`);
+        }
+      }
+    } else if (ranPeriodicCompare && conn.pausedByLimit && total > 0) {
+      conn.syncPlayCheck = {
+        startedAt: Date.now(),
+        flushing: false,
+        flushedAt: 0,
+        sawViewingReq: false,
+        sawViewingRes: false,
+        sawBbsReq: false,
+        sawBbsRes: false,
+        bbsTotalPopcorn: null,
+        bbsNowDate: null,
+        bbsOk: null,
+        lastReqAt: 0,
+        readyAt: 0,
+      };
+      bumpResumeToken(conn);
+      actionNeeded = true;
+      log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m sync-play started (pausedByLimit=true, playing until reportviewingduration + reportbbstaskstatus)`);
+    }
+
+    if (actionNeeded) {
       const actionContexts = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
       if (actionContexts.length > 0) {
         const after = await Promise.all(actionContexts.map((cid) => evaluateAgent(conn, cid)));
@@ -1728,7 +2189,8 @@ function windowSnapshots() {
     tagPopcorn: c.tagPopcornScore,
     dialogPopcorn: c.lastDialogCompareScore,
     lastCompareAt: c.lastDialogCompareAt || null,
-    pausedByLimit: !!c.pausedByLimit,
+    pausedByLimit: !!(c.pausedByLimit && (!c.syncPlayCheck || c.syncPlayCheck.flushing)),
+    syncChecking: !!c.syncPlayCheck,
     userNickname: c.userNickname || null,
     userAvatarUrl: c.userAvatarUrl || null,
   }));
@@ -1743,6 +2205,7 @@ function statusPayload() {
     loop: desiredLoop,
     mute: desiredMute,
     popcornLimit,
+    syncIntervalMinutes,
     miniapps: windows.length,
     videos,
     windows,
@@ -1861,6 +2324,22 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && path === '/api/sync_interval') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const nextMinutes = clampSyncInterval(firstDefined(
+        url.searchParams.get('minutes'),
+        body.minutes,
+        body.syncIntervalMinutes,
+      ));
+      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
+      syncIntervalMinutes = nextMinutes;
+      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
     if (req.method === 'GET' && path === '/api/health') {
       sendJson(res, 200, { ok: true, version: BRIDGE_VERSION, parentPid: PARENT_PID || null });
       return;
@@ -1872,6 +2351,22 @@ const httpServer = http.createServer(async (req, res) => {
       const rate = clampRate(firstDefined(url.searchParams.get('rate'), body.rate));
       if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid rate' }); return; }
       desiredRate = rate;
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/sync_interval') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const nextMinutes = clampSyncInterval(firstDefined(
+        url.searchParams.get('minutes'),
+        body.minutes,
+        body.syncIntervalMinutes,
+      ));
+      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
+      syncIntervalMinutes = nextMinutes;
+      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
       await tick(true);
       sendJson(res, 200, statusPayload());
       return;
@@ -1889,6 +2384,22 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === 'POST' && path === '/api/sync_interval') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const nextMinutes = clampSyncInterval(firstDefined(
+        url.searchParams.get('minutes'),
+        body.minutes,
+        body.syncIntervalMinutes,
+      ));
+      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
+      syncIntervalMinutes = nextMinutes;
+      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
     if (req.method === 'POST' && (path === '/api/loop' || path === '/api/mute')) {
       const key = path === '/api/loop' ? 'loop' : 'mute';
       let body = {};
@@ -1897,6 +2408,22 @@ const httpServer = http.createServer(async (req, res) => {
       if (parsed === null) { sendJson(res, 400, { ok: false, error: `invalid ${key}` }); return; }
       if (key === 'loop') desiredLoop = parsed;
       else desiredMute = parsed;
+      await tick(true);
+      sendJson(res, 200, statusPayload());
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/api/sync_interval') {
+      let body = {};
+      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
+      const nextMinutes = clampSyncInterval(firstDefined(
+        url.searchParams.get('minutes'),
+        body.minutes,
+        body.syncIntervalMinutes,
+      ));
+      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
+      syncIntervalMinutes = nextMinutes;
+      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
       await tick(true);
       sendJson(res, 200, statusPayload());
       return;
@@ -1973,14 +2500,23 @@ module.exports = {
   BRIDGE_VERSION,
   DEFAULT_POPCORN_LIMIT,
   RESET_CONFIRM_TICKS,
+  DEFAULT_SYNC_INTERVAL_MINUTES,
   POPCORN_COMPARE_INTERVAL_MS,
   POPCORN_COMPARE_DIFF_THRESHOLD,
+  KEEPALIVE_INTERVAL_MS,
+  SYNC_PLAY_FLUSH_MS,
+  SYNC_PLAY_TIMEOUT_MS,
   clampPopcornLimit,
+  clampSyncInterval,
   MiniappConnection,
   agentExpression,
   readPopcornOnlyExpression,
   openPopcornDialogExpression,
   closePopcornDialogExpression,
+  serviceContextProbeExpression,
+  installNetMonitorExpression,
+  drainNetEventsExpression,
+  keepAliveExpression,
   probePopcornDialog,
   assignTargetSlot,
   updatePopcornState,

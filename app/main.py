@@ -32,13 +32,15 @@ APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 16
+BRIDGE_VERSION = 19
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
 DEFAULT_MUTE = True
 DEFAULT_POPCORN_LIMIT = 38000
 POPCORN_LIMIT_MIN, POPCORN_LIMIT_MAX = 1, 100000000
+DEFAULT_SYNC_INTERVAL_MINUTES = 30
+SYNC_INTERVAL_MIN, SYNC_INTERVAL_MAX = 1, 1440
 AVATAR_SIZE = 16
 FINE_STEP = 0.01
 HOTKEY_STEP = 0.1
@@ -1070,6 +1072,16 @@ def clamp_popcorn_limit(value, fallback=DEFAULT_POPCORN_LIMIT):
     return max(POPCORN_LIMIT_MIN, min(POPCORN_LIMIT_MAX, int(n)))
 
 
+def clamp_sync_interval(value, fallback=DEFAULT_SYNC_INTERVAL_MINUTES):
+    try:
+        n = float(value)
+    except Exception:
+        return fallback
+    if n != n or n in (float("inf"), float("-inf")):
+        return fallback
+    return max(SYNC_INTERVAL_MIN, min(SYNC_INTERVAL_MAX, int(n)))
+
+
 def api(path, method="GET", payload=None, timeout=4.5):
     data = None
     headers = {}
@@ -1270,7 +1282,7 @@ class BridgeServer:
                 pass
             self.log_handle = None
 
-    def start(self, init_rate=None, init_loop=None, init_mute=None, init_popcorn_limit=None):
+    def start(self, init_rate=None, init_loop=None, init_mute=None, init_popcorn_limit=None, init_sync_interval=None):
         self.start_error = ""
         info = self.health_info()
         if info is not None:
@@ -1320,6 +1332,8 @@ class BridgeServer:
             env["GB_INIT_MUTE"] = "1" if init_mute else "0"
         if init_popcorn_limit is not None:
             env["GB_INIT_POPCORN_LIMIT"] = str(init_popcorn_limit)
+        if init_sync_interval is not None:
+            env["GB_INIT_SYNC_INTERVAL_MINUTES"] = str(init_sync_interval)
         try:
             self.proc = subprocess.Popen(
                 [node, os.path.join(ROOT, "server", "bridge.cjs")],
@@ -1957,6 +1971,10 @@ class App:
         self.popcorn_limit = clamp_popcorn_limit(
             self.cfg.get("popcorn_limit", DEFAULT_POPCORN_LIMIT), DEFAULT_POPCORN_LIMIT
         )
+        self.sync_interval_minutes = clamp_sync_interval(
+            self.cfg.get("sync_interval_minutes", DEFAULT_SYNC_INTERVAL_MINUTES),
+            DEFAULT_SYNC_INTERVAL_MINUTES,
+        )
         self.events = queue.Queue()
         self.stop_event = threading.Event()
         self.status_busy = False
@@ -1964,10 +1982,12 @@ class App:
         self._loop_gen = 0
         self._mute_gen = 0
         self._popcorn_limit_gen = 0
+        self._sync_interval_gen = 0
         self._initial_rate_pending = False
         self._initial_loop_pending = False
         self._initial_mute_pending = False
         self._initial_popcorn_limit_pending = False
+        self._initial_sync_interval_pending = False
         self._closing = False
         self._notice_until = 0.0
         self._notice_sticky = False
@@ -1984,7 +2004,9 @@ class App:
         self.last_status = {
             "connected": False, "miniapps": 0, "videos": 0,
             "rate": self.rate, "loop": self.loop, "mute": self.mute,
-            "popcornLimit": self.popcorn_limit, "windows": [],
+            "popcornLimit": self.popcorn_limit,
+            "syncIntervalMinutes": self.sync_interval_minutes,
+            "windows": [],
         }
         self.rate_buttons = {}
         self._drag_origin = None
@@ -2089,6 +2111,31 @@ class App:
         )
         self.reload_btn.pack(side="right", padx=(0, 6), ipady=2)
 
+        sync_box = tk.Frame(header, bg=COLORS["bg"])
+        sync_box.pack(side="right", padx=(0, 8))
+        sync_lbl = tk.Label(
+            sync_box, text="保活", bg=COLORS["bg"], fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        sync_lbl.pack(side="left")
+        self.sync_interval_var = tk.StringVar(value=str(self.sync_interval_minutes))
+        self.sync_interval_entry = tk.Entry(
+            sync_box, textvariable=self.sync_interval_var, width=4, justify="center",
+            bg=COLORS["panel"], fg=COLORS["green"], insertbackground=COLORS["green"],
+            relief="flat", bd=0, font=("Consolas", 10, "bold"),
+        )
+        self.sync_interval_entry.pack(side="left", padx=(3, 2), ipady=1)
+        self.sync_interval_entry.bind("<Return>", self.apply_sync_interval_entry)
+        self.sync_interval_entry.bind("<KP_Enter>", self.apply_sync_interval_entry)
+        self.sync_interval_entry.bind("<FocusIn>", lambda e: self.sync_interval_entry.select_range(0, "end"))
+        self.sync_interval_entry.bind("<FocusOut>", self.on_sync_interval_focus_out)
+        self.sync_interval_entry.bind("<Escape>", self.cancel_sync_interval_entry)
+        sync_unit = tk.Label(
+            sync_box, text="分", bg=COLORS["bg"], fg=COLORS["muted"],
+            font=("Microsoft YaHei UI", 8),
+        )
+        sync_unit.pack(side="left")
+
         row = tk.Frame(r, bg=COLORS["bg"])
         row.pack(fill="x", padx=10, pady=(8, 0))
 
@@ -2152,7 +2199,8 @@ class App:
         self.popcorn_slot_labels = []
         self._ensure_popcorn_label_count(1)
 
-        for widget in (r, header, title, hint, self.script_label, self.window_label, self.restart_label,
+        for widget in (r, header, title, sync_box, sync_lbl, sync_unit,
+                       hint, self.script_label, self.window_label, self.restart_label,
                        footer, popcorn_bar, self.popcorn_slots_frame):
             widget.bind("<Button-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.on_drag)
@@ -2298,7 +2346,7 @@ class App:
 
     # ---- actions ----
     def _current_gens(self):
-        return self._rate_gen, self._loop_gen, self._mute_gen, self._popcorn_limit_gen
+        return self._rate_gen, self._loop_gen, self._mute_gen, self._popcorn_limit_gen, self._sync_interval_gen
 
     def _update_toggle_button(self, button, label, active):
         if active:
@@ -2389,6 +2437,77 @@ class App:
     def apply_saved_popcorn_limit(self):
         self.set_popcorn_limit(self.popcorn_limit, save=False, clear_initial=True)
 
+    def apply_saved_sync_interval(self):
+        self.set_sync_interval(self.sync_interval_minutes, save=False, clear_initial=True)
+
+    def _refresh_sync_interval_entry(self, force=False):
+        try:
+            if force or self.root.focus_get() is not self.sync_interval_entry:
+                self.sync_interval_var.set(str(self.sync_interval_minutes))
+        except Exception:
+            self.sync_interval_var.set(str(self.sync_interval_minutes))
+
+    def _parse_sync_interval_text(self):
+        raw = self.sync_interval_var.get().strip()
+        val = int(float(raw))
+        if val < SYNC_INTERVAL_MIN or val > SYNC_INTERVAL_MAX:
+            raise ValueError("out of range")
+        return val
+
+    def on_sync_interval_focus_out(self, event=None):
+        try:
+            val = self._parse_sync_interval_text()
+        except Exception:
+            self._refresh_sync_interval_entry(force=True)
+            return
+        if val != self.sync_interval_minutes:
+            self.set_sync_interval(val, save=True, force_entry=True)
+        else:
+            self._refresh_sync_interval_entry(force=True)
+
+    def cancel_sync_interval_entry(self, event=None):
+        self._refresh_sync_interval_entry(force=True)
+        self.root.focus_set()
+        return "break"
+
+    def apply_sync_interval_entry(self, event=None):
+        try:
+            val = self._parse_sync_interval_text()
+        except Exception:
+            self._refresh_sync_interval_entry(force=True)
+            self.root.focus_set()
+            return "break"
+        self.set_sync_interval(val, save=True, force_entry=True)
+        self.root.focus_set()
+        return "break"
+
+    def set_sync_interval(self, value, save=True, clear_initial=False, force_entry=True):
+        value = clamp_sync_interval(value, self.sync_interval_minutes)
+        self._sync_interval_gen += 1
+        gens = self._current_gens()
+        self.sync_interval_minutes = value
+        if isinstance(self.last_status, dict):
+            self.last_status["syncIntervalMinutes"] = value
+        self._refresh_sync_interval_entry(force=force_entry)
+        if save:
+            self.cfg["sync_interval_minutes"] = value
+            save_config(self.cfg)
+        threading.Thread(
+            target=self._set_sync_interval_bg,
+            args=(value, gens, clear_initial),
+            daemon=True,
+        ).start()
+
+    def _set_sync_interval_bg(self, value, gens, clear_initial=False):
+        try:
+            result = api("/api/sync_interval", "POST", {"minutes": value})
+            self.events.put(("status", (*gens, result)))
+        except Exception as e:
+            log("set sync_interval failed:", e)
+        finally:
+            if clear_initial:
+                self.events.put(("initial_sync_interval_done", None))
+
     def set_popcorn_limit(self, value, save=True, clear_initial=False):
         value = clamp_popcorn_limit(value, self.popcorn_limit)
         self._popcorn_limit_gen += 1
@@ -2471,6 +2590,7 @@ class App:
                 init_loop=self.loop,
                 init_mute=self.mute,
                 init_popcorn_limit=self.popcorn_limit,
+                init_sync_interval=self.sync_interval_minutes,
             ))
         except Exception as e:
             log("bridge start error:", e)
@@ -2521,10 +2641,12 @@ class App:
                         self._initial_loop_pending = True
                         self._initial_mute_pending = True
                         self._initial_popcorn_limit_pending = True
+                        self._initial_sync_interval_pending = True
                         self.apply_saved_rate()
                         self.apply_saved_loop()
                         self.apply_saved_mute()
                         self.apply_saved_popcorn_limit()
+                        self.apply_saved_sync_interval()
                 elif kind == "drama_windows":
                     self._apply_drama_windows(data)
                 elif kind == "initial_rate_done":
@@ -2535,6 +2657,8 @@ class App:
                     self._initial_mute_pending = False
                 elif kind == "initial_popcorn_limit_done":
                     self._initial_popcorn_limit_pending = False
+                elif kind == "initial_sync_interval_done":
+                    self._initial_sync_interval_pending = False
                 elif kind == "hotkey":
                     self.adjust(data)
                 elif kind == "hotkey_status":
@@ -2542,8 +2666,8 @@ class App:
                         text=("Ctrl+Alt+↑/↓ 每次 0.1 · Ctrl+Alt+0 重置" if data else "快捷键注册失败（可能被其他软件占用）"))
                 elif kind == "status" and data:
                     self._bridge_down = False
-                    r_gen, l_gen, m_gen, p_gen, status = data
-                    self.apply_status(r_gen, l_gen, m_gen, p_gen, status)
+                    r_gen, l_gen, m_gen, p_gen, s_gen, status = data
+                    self.apply_status(r_gen, l_gen, m_gen, p_gen, s_gen, status)
                 elif kind == "reload_done" and data:
                     self._reload_busy = False
                     if hasattr(self, "reload_btn"):
@@ -2752,7 +2876,7 @@ class App:
         caption, color = self._waiting_caption()
         self.state_label.configure(text=caption, fg=color)
 
-    def apply_status(self, r_gen, l_gen, m_gen, p_gen, status):
+    def apply_status(self, r_gen, l_gen, m_gen, p_gen, s_gen, status):
         self.last_status = status
         server_rate = clamp_rate(status.get("rate", self.rate), self.rate)
         if r_gen == self._rate_gen and not self._initial_rate_pending and abs(server_rate - self.rate) > 0.001:
@@ -2772,6 +2896,11 @@ class App:
             server_limit = clamp_popcorn_limit(status.get("popcornLimit", self.popcorn_limit), self.popcorn_limit)
             if p_gen == self._popcorn_limit_gen and not self._initial_popcorn_limit_pending and server_limit != self.popcorn_limit:
                 self.popcorn_limit = server_limit
+        if "syncIntervalMinutes" in status:
+            server_mins = clamp_sync_interval(status.get("syncIntervalMinutes", self.sync_interval_minutes), self.sync_interval_minutes)
+            if s_gen == self._sync_interval_gen and not self._initial_sync_interval_pending and server_mins != self.sync_interval_minutes:
+                self.sync_interval_minutes = server_mins
+                self._refresh_sync_interval_entry(force=False)
         show_routine_detail = (not self._notice_sticky) and (time.monotonic() >= self._notice_until)
         if status.get("connected"):
             videos = int(status.get("videos", 0))
