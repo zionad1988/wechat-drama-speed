@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 20;
+const BRIDGE_VERSION = 21;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -18,12 +18,13 @@ const DEFAULT_LOOP = true;
 const DEFAULT_MUTE = true;
 const DEFAULT_POPCORN_LIMIT = 38000;
 const RESET_CONFIRM_TICKS = 2;
-const DEFAULT_SYNC_INTERVAL_MINUTES = 30;
+const DEFAULT_SYNC_INTERVAL_MINUTES = 5;
 const SYNC_INTERVAL_MIN = 1;
 const SYNC_INTERVAL_MAX = 1440;
 const POPCORN_COMPARE_INTERVAL_MS = DEFAULT_SYNC_INTERVAL_MINUTES * 60 * 1000;
 const POPCORN_COMPARE_DIFF_THRESHOLD = 1000;
 const KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000;
+const DIRECT_REPORT_RECENT_GRACE_MS = 15 * 1000;
 const SYNC_PULSE_PLAY_MS = 2500;
 const SYNC_PULSE_PLAY_MAX_MS = 5000;
 const SYNC_PULSE_WAIT_MS = 4000;
@@ -105,6 +106,10 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function cstDateString(ms = Date.now()) {
+  return new Date(ms + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '');
+}
+
 function bumpResumeToken(conn) {
   const nowToken = Date.now();
   conn.resumeToken = nowToken > conn.resumeToken ? nowToken : conn.resumeToken + 1;
@@ -124,6 +129,10 @@ class MiniappConnection {
     this.maxContextId = 12;
     this.appid = null;
     this.appidCheckedAt = 0;
+    this.appVersion = '';
+    this.deviceVersion = '';
+    this.appInfoCheckedAt = 0;
+    this.connectedAt = Date.now();
     this.mainCtx = null;
     this.appServiceCtx = null;
     this.serviceCtxCheckedAt = 0;
@@ -131,6 +140,10 @@ class MiniappConnection {
     this.netEventSeq = 0;
     this.lastKeepAliveAt = 0;
     this.lastKeepAliveOk = null;
+    this.lastPeriodicReportAt = 0;
+    this.lastViewingReportAt = 0;
+    this.lastReportActivityAt = 0;
+    this.serverPopcorn = null;
     this.syncPlayCheck = null;
     this.pendingBbsReport = null;
     this.videoCount = 0;
@@ -1277,21 +1290,34 @@ function installNetMonitorExpression() {
       return { ok: false, reason: 'no-bridge' };
     }
     var S = globalThis.__GB_NET_MON__;
-    if (S && S.ver === 1 && S.hooked) {
+    if (S && S.ver === 2 && S.hooked) {
       return { ok: true, already: true };
     }
     var origInv = (S && S.origInv) || WeixinJSBridge.invoke;
+    var prevEvents = (S && Array.isArray(S.events)) ? S.events : [];
     S = globalThis.__GB_NET_MON__ = {
-      ver: 1,
+      ver: 2,
       hooked: true,
       origInv: origInv,
       seq: (S && S.seq) || 0,
-      events: []
+      events: prevEvents,
+      lastViewingPost: (S && S.lastViewingPost) || null,
+      lastBbsPost: (S && S.lastBbsPost) || null,
+      lastAppVersion: (S && S.lastAppVersion) || '',
+      lastDeviceVersion: (S && S.lastDeviceVersion) || '',
+      lastNaturalReqAt: (S && S.lastNaturalReqAt) || 0,
+      earnDayDate: (S && S.earnDayDate) || '',
+      earnDayWatchSec: (S && S.earnDayWatchSec) || 0,
+      syntheticLaunchMs: (S && S.syntheticLaunchMs) || 0
     };
     function tryJson(raw) {
       if (!raw) return null;
       if (typeof raw === 'object') return raw;
       try { return JSON.parse(String(raw)); } catch (e) { return null; }
+    }
+    function clonePlain(obj) {
+      if (!obj || typeof obj !== 'object') return null;
+      try { return JSON.parse(JSON.stringify(obj)); } catch (e) { return null; }
     }
     function pushEv(item) {
       item.seq = ++S.seq;
@@ -1308,7 +1334,12 @@ function installNetMonitorExpression() {
         else if (qs.indexOf('action=reportbbstaskstatus') !== -1) kind = 'reportbbstaskstatus';
         if (kind) {
           var pd = tryJson(params.data.data.post_data) || {};
+          var pdCopy = clonePlain(pd);
+          S.lastNaturalReqAt = Date.now();
+          if (pdCopy && pdCopy.appversion) S.lastAppVersion = String(pdCopy.appversion);
+          if (pdCopy && pdCopy.device_version) S.lastDeviceVersion = String(pdCopy.device_version);
           if (kind === 'reportviewingduration') {
+            if (pdCopy) S.lastViewingPost = pdCopy;
             reqSummary = {
               dramaId: pd.drama_id || null,
               duration: pd.duration !== undefined ? pd.duration : null,
@@ -1316,6 +1347,7 @@ function installNetMonitorExpression() {
               ts: pd.now_timestamp || null
             };
           } else {
+            if (pdCopy) S.lastBbsPost = pdCopy;
             var code = pd.bbs_auth_code ? String(pd.bbs_auth_code) : '';
             reqSummary = {
               dramaId: pd.drama_id || null,
@@ -1365,6 +1397,245 @@ function installNetMonitorExpression() {
       return origInv.call(this, api, params, wrappedCb, extra);
     };
     return { ok: true, already: false };
+  })()`;
+}
+
+function readDramaInfoExpression() {
+  return `(function(){
+    try {
+      if (typeof document === 'undefined' || !document.body) return null;
+      var d = document.body.__wxElement && document.body.__wxElement.data;
+      if (!d || typeof d !== 'object') return null;
+      var dramaId = d.dramaId !== undefined && d.dramaId !== null ? String(d.dramaId) : '';
+      var srcAppid = d.srcAppid !== undefined && d.srcAppid !== null ? String(d.srcAppid) : '';
+      var serialNo = typeof d.serialNo === 'number' && Number.isFinite(d.serialNo) ? Math.floor(d.serialNo) : null;
+      if (!dramaId && !srcAppid && serialNo === null) return null;
+      return { dramaId: dramaId, srcAppid: srcAppid, serialNo: serialNo };
+    } catch (e) { return null; }
+  })()`;
+}
+
+function directReportPopcornExpression(opts = {}) {
+  const cfgJson = JSON.stringify({
+    mode: opts.mode === 'earn' ? 'earn' : 'probe',
+    durationSec: typeof opts.durationSec === 'number' && Number.isFinite(opts.durationSec) ? Math.max(0, Math.floor(opts.durationSec)) : 0,
+    showPopcorn: typeof opts.showPopcorn === 'number' && Number.isFinite(opts.showPopcorn) ? Math.max(0, Math.floor(opts.showPopcorn)) : 0,
+    dramaId: opts.dramaId ? String(opts.dramaId) : '',
+    srcAppid: opts.srcAppid ? String(opts.srcAppid) : '',
+    serialNo: typeof opts.serialNo === 'number' && Number.isFinite(opts.serialNo) ? Math.floor(opts.serialNo) : null,
+    appVersion: opts.appVersion ? String(opts.appVersion) : '',
+    deviceVersion: opts.deviceVersion ? String(opts.deviceVersion) : '',
+    cstDate: opts.cstDate ? String(opts.cstDate) : '',
+  });
+  return `(function(){
+    var cfg = ${cfgJson};
+    if (typeof WeixinJSBridge === 'undefined' || typeof WeixinJSBridge.invoke !== 'function') {
+      return Promise.resolve({ ok: false, reason: 'no-bridge' });
+    }
+    var S = globalThis.__GB_NET_MON__ || null;
+    var inv = (S && typeof S.origInv === 'function') ? S.origInv : WeixinJSBridge.invoke;
+    var lastView = (S && S.lastViewingPost) || null;
+    var lastBbs = (S && S.lastBbsPost) || null;
+    var launch = (typeof __wxConfig !== 'undefined' && __wxConfig && __wxConfig.appLaunchInfo) ? __wxConfig.appLaunchInfo : {};
+    var launchQ = launch.query || {};
+    var acct = (typeof __wxConfig !== 'undefined' && __wxConfig && __wxConfig.accountInfo) ? __wxConfig.accountInfo : {};
+    var nowMs = Date.now();
+    var nowSec = Math.floor(nowMs / 1000);
+    var cstDate = cfg.cstDate || new Date(nowMs + 8 * 3600 * 1000).toISOString().slice(0, 10).replace(/-/g, '');
+
+    var appid = (lastBbs && lastBbs.appid) || (lastView && lastView.appid) || acct.appId || 'wx404dde55fb12df78';
+    var appversion = (lastBbs && lastBbs.appversion) || (S && S.lastAppVersion) || cfg.appVersion || '2.5.3';
+    var weappVersion = (lastBbs && lastBbs.weapp_version) || appversion;
+    var device = (lastBbs && typeof lastBbs.device === 'number') ? lastBbs.device : 2;
+    var deviceVersion = (lastBbs && lastBbs.device_version) || (S && S.lastDeviceVersion) || cfg.deviceVersion || 'Windows 11 x64';
+    var officialMode = (lastBbs && typeof lastBbs.official_wxa_mode === 'number') ? lastBbs.official_wxa_mode : 0;
+    var srcAppid = cfg.srcAppid || (lastBbs && lastBbs.src_appid) || (lastView && lastView.src_appid) || (launchQ.srcAppid ? String(launchQ.srcAppid) : '');
+    var dramaId = cfg.dramaId || (lastBbs && lastBbs.drama_id) || (lastView && lastView.drama_id) || (launchQ.dramaId ? String(launchQ.dramaId) : '');
+    var serialNo = (typeof cfg.serialNo === 'number') ? cfg.serialNo : ((lastBbs && typeof lastBbs.serial_no === 'number') ? lastBbs.serial_no : 1);
+    var bbsAuthCode = (lastBbs && lastBbs.bbs_auth_code ? String(lastBbs.bbs_auth_code) : '') ||
+      (lastView && lastView.ext_info ? String(lastView.ext_info) : '') ||
+      (launchQ._bbsAuthCode ? String(launchQ._bbsAuthCode) : '');
+    var extInfo = (lastBbs && lastBbs.ext_info ? String(lastBbs.ext_info) : '') ||
+      (lastView && lastView.ext_info ? String(lastView.ext_info) : '') ||
+      bbsAuthCode;
+    var sessionId = (lastView && lastView.session_id ? String(lastView.session_id) : '') ||
+      String(launch.sessionid || launch.sessionId || '');
+    var scene = (lastView && typeof lastView.scene === 'number') ? lastView.scene : Number(launch.scene || 1037);
+    var sceneNote = (lastView && lastView.scene_note ? String(lastView.scene_note) : '') ||
+      String(launch.scene_note || '');
+    var launchMs = Number(launch.clickTimestamp) || (S && S.syntheticLaunchMs) || nowMs;
+    if (S && !S.syntheticLaunchMs) S.syntheticLaunchMs = launchMs;
+    var launchSec = Math.floor(launchMs / 1000);
+
+    if (!bbsAuthCode) {
+      return Promise.resolve({ ok: false, reason: 'missing-auth' });
+    }
+    if (!dramaId || !srcAppid) {
+      return Promise.resolve({ ok: false, reason: 'missing-drama' });
+    }
+
+    function tryJson(raw) {
+      if (!raw) return null;
+      if (typeof raw === 'object') return raw;
+      try { return JSON.parse(String(raw)); } catch (e) { return null; }
+    }
+    function invokeHot(qs, postObj) {
+      return new Promise(function(resolve) {
+        var settled = false;
+        setTimeout(function(){ if (!settled) { settled = true; resolve({ timeout: true }); } }, 4500);
+        try {
+          inv.call(WeixinJSBridge, 'operateWXData', {
+            data: {
+              api_name: 'webapi_wxahotdrama',
+              data: {
+                query_string: qs,
+                post_data: JSON.stringify(postObj)
+              },
+              operate_directly: true,
+              env: 1
+            },
+            timeout: 60000,
+            requestInQueue: false,
+            isImportant: false,
+            keepAlive: true,
+            useQuic: false
+          }, function(res) {
+            if (!settled) { settled = true; resolve(res || {}); }
+          });
+        } catch (e) {
+          if (!settled) { settled = true; resolve({ invokeError: String(e) }); }
+        }
+      });
+    }
+
+    var isEarn = cfg.mode === 'earn' && cfg.durationSec > 0;
+    var nextEarnSec = 0;
+    if (isEarn) {
+      var prevSec = (S && S.earnDayDate === cstDate && typeof S.earnDayWatchSec === 'number') ? S.earnDayWatchSec : 0;
+      nextEarnSec = prevSec + cfg.durationSec;
+    }
+
+    function callBbsStatus(viewingOk, viewingErr) {
+      var watchId = isEarn ? ('watch-gb-' + launchMs + '-' + cstDate) : ('watch-probe-' + launchMs);
+      var bbsPayload = {
+        f: 'json',
+        action: 'reportbbstaskstatus',
+        appid: appid,
+        appversion: appversion,
+        weapp_version: weappVersion,
+        device: device,
+        device_version: deviceVersion,
+        official_wxa_mode: officialMode,
+        is_logged_in: true,
+        src_appid: srcAppid,
+        drama_id: dramaId,
+        bbs_auth_code: bbsAuthCode,
+        watch_id: watchId,
+        watch_begin_this_time: launchSec,
+        watch_all_this_time: nextEarnSec,
+        watch_all_day_time: nextEarnSec,
+        show_total_popcorn: cfg.showPopcorn,
+        now_timestamp: nowSec,
+        source_type: 0,
+        ext_info: extInfo,
+        serial_no: serialNo
+      };
+      return invokeHot('action=reportbbstaskstatus', bbsPayload).then(function(r2) {
+        if (r2 && r2.timeout) {
+          return { ok: false, reason: 'bbs-timeout', mode: isEarn ? 'earn' : 'probe', durationSec: isEarn ? cfg.durationSec : 0, dramaId: dramaId, viewingOk: viewingOk, viewingErr: viewingErr };
+        }
+        if (r2 && r2.invokeError) {
+          return { ok: false, reason: 'bbs-invoke-error', err: r2.invokeError, mode: isEarn ? 'earn' : 'probe', durationSec: isEarn ? cfg.durationSec : 0, dramaId: dramaId, viewingOk: viewingOk, viewingErr: viewingErr };
+        }
+        var outer2 = (r2 && r2.data) || {};
+        var inner2 = tryJson(outer2.data);
+        var rules = inner2 && inner2.popcorn_rules;
+        var errNo = outer2.err_no !== undefined ? outer2.err_no : null;
+        var errMsg = (r2 && r2.errMsg) || null;
+        var errorMessage = inner2 && inner2.error_message !== undefined ? inner2.error_message : null;
+        var totalPopcorn = (inner2 && typeof inner2.total_popcorn === 'number') ? Math.floor(inner2.total_popcorn) : null;
+        var watchAllTime = (inner2 && typeof inner2.watch_all_time === 'number') ? Math.floor(inner2.watch_all_time) : null;
+        var nowDate = (rules && rules.now_date) ? String(rules.now_date) : cstDate;
+        if (errNo !== 0 || errorMessage !== 'OK' || totalPopcorn === null) {
+          return {
+            ok: false,
+            reason: 'bbs-failed',
+            mode: isEarn ? 'earn' : 'probe',
+            durationSec: isEarn ? cfg.durationSec : 0,
+            dramaId: dramaId,
+            viewingOk: viewingOk,
+            viewingErr: viewingErr,
+            errNo: errNo,
+            errMsg: errMsg,
+            errorMessage: errorMessage,
+            raw: outer2.data !== undefined ? String(outer2.data).slice(0, 260) : (errMsg || '')
+          };
+        }
+        if (S && isEarn) {
+          S.earnDayDate = cstDate;
+          S.earnDayWatchSec = nextEarnSec;
+        }
+        return {
+          ok: true,
+          mode: isEarn ? 'earn' : 'probe',
+          durationSec: isEarn ? cfg.durationSec : 0,
+          dramaId: dramaId,
+          viewingOk: viewingOk,
+          viewingErr: viewingErr,
+          errNo: errNo,
+          errorMessage: errorMessage,
+          totalPopcorn: totalPopcorn,
+          watchAllTime: watchAllTime,
+          nowDate: nowDate
+        };
+      });
+    }
+
+    if (!isEarn) {
+      return callBbsStatus(null, null);
+    }
+
+    var viewPayload = {
+      f: 'json',
+      action: 'reportviewingduration',
+      appid: appid,
+      appversion: appversion,
+      weapp_version: weappVersion,
+      device: device,
+      device_version: deviceVersion,
+      official_wxa_mode: officialMode,
+      is_logged_in: true,
+      src_appid: srcAppid,
+      drama_id: dramaId,
+      source: 10,
+      visited_id: srcAppid + '_' + dramaId + '_' + launchMs,
+      duration: cfg.durationSec,
+      session_id: sessionId,
+      scene: scene,
+      scene_note: sceneNote,
+      hot_launch_duration: nextEarnSec,
+      now_timestamp: nowSec,
+      ext_info: extInfo
+    };
+    return invokeHot('action=reportviewingduration', viewPayload).then(function(r1) {
+      var viewingOk = false;
+      var viewingErr = null;
+      if (r1 && r1.timeout) {
+        viewingErr = 'timeout';
+      } else if (r1 && r1.invokeError) {
+        viewingErr = r1.invokeError;
+      } else {
+        var outer1 = (r1 && r1.data) || {};
+        var inner1 = tryJson(outer1.data);
+        var baseResp = inner1 && inner1.base_resp;
+        if (outer1.err_no === 0 && (!baseResp || baseResp.ret === 0)) {
+          viewingOk = true;
+        } else {
+          viewingErr = outer1.data !== undefined ? String(outer1.data).slice(0, 160) : ((r1 && r1.errMsg) || 'err');
+        }
+      }
+      return callBbsStatus(viewingOk, viewingErr);
+    });
   })()`;
 }
 
@@ -1434,7 +1705,10 @@ function keepAliveExpression() {
 }
 
 async function identifyServiceContexts(conn) {
-  if (conn.mainCtx !== null && conn.appServiceCtx !== null) return;
+  if (conn.mainCtx !== null && conn.appServiceCtx !== null) {
+    await ensureAppRuntimeInfo(conn);
+    return;
+  }
   const now = Date.now();
   if (now - conn.serviceCtxCheckedAt < 3000) return;
   conn.serviceCtxCheckedAt = now;
@@ -1455,6 +1729,66 @@ async function identifyServiceContexts(conn) {
       conn.appServiceCtx = cid;
     }
   }
+  await ensureAppRuntimeInfo(conn);
+}
+
+async function ensureAppRuntimeInfo(conn) {
+  if (conn.appServiceCtx === null || (conn.appVersion && conn.deviceVersion)) return;
+  const now = Date.now();
+  if (now - conn.appInfoCheckedAt < 10000) return;
+  conn.appInfoCheckedAt = now;
+  const expr = "(function(){try{var a=typeof wx!=='undefined'&&wx.getAccountInfoSync?wx.getAccountInfoSync():null;var s=typeof wx!=='undefined'&&wx.getSystemInfoSync?wx.getSystemInfoSync():null;return{appVersion:(a&&a.miniProgram&&a.miniProgram.version)||'',deviceVersion:(s&&s.system)||''};}catch(e){return null;}})()";
+  const r = await conn.evaluate(expr, conn.appServiceCtx, 1200);
+  if (!r.ok || !r.value || typeof r.value !== 'object') return;
+  if (typeof r.value.appVersion === 'string' && r.value.appVersion) conn.appVersion = r.value.appVersion;
+  if (typeof r.value.deviceVersion === 'string' && r.value.deviceVersion) conn.deviceVersion = r.value.deviceVersion;
+}
+
+async function readDramaInfoAcrossContexts(conn, primaryCid) {
+  const candidates = [];
+  if (primaryCid !== null && primaryCid !== undefined) candidates.push(primaryCid);
+  for (const cid of [...conn.videoCtx, ...conn.popcornCtx]) {
+    if (!candidates.includes(cid)) candidates.push(cid);
+  }
+  if (candidates.length === 0) return null;
+  const expr = readDramaInfoExpression();
+  const resList = await Promise.all(candidates.map((cid) => conn.evaluate(expr, cid, 900)));
+  for (const r of resList) {
+    if (r.ok && r.value && typeof r.value === 'object' && (r.value.dramaId || r.value.srcAppid)) {
+      return r.value;
+    }
+  }
+  return null;
+}
+
+async function runDirectReport(conn, mode, durationSec, showPopcorn, domInfo) {
+  if (!conn || conn.mainCtx === null) {
+    return { ok: false, reason: 'no-main-ctx' };
+  }
+  const info = domInfo || {};
+  const expr = directReportPopcornExpression({
+    mode,
+    durationSec,
+    showPopcorn,
+    dramaId: info.dramaId || '',
+    srcAppid: info.srcAppid || '',
+    serialNo: typeof info.serialNo === 'number' ? info.serialNo : null,
+    appVersion: conn.appVersion || '',
+    deviceVersion: conn.deviceVersion || '',
+    cstDate: cstDateString(),
+  });
+  const r = await conn.evaluate(expr, conn.mainCtx, 6500);
+  if (!r.ok) {
+    if (r.error && r.error.includes('Cannot find context')) {
+      conn.mainCtx = null;
+      conn.netHookInstalled = false;
+    }
+    return { ok: false, reason: r.error || 'eval-failed' };
+  }
+  if (!r.value || typeof r.value !== 'object') {
+    return { ok: false, reason: 'empty-result' };
+  }
+  return r.value;
 }
 
 async function ensureNetMonitor(conn) {
@@ -1516,11 +1850,19 @@ async function drainAndLogNetEvents(conn) {
       conn.netEventSeq = ev.seq;
     }
     logNetEvent(conn, ev);
+    if (ev.kind === 'reportviewingduration' || ev.kind === 'reportbbstaskstatus') {
+      const evAt = typeof ev.at === 'number' ? ev.at : Date.now();
+      if (evAt > conn.lastReportActivityAt) conn.lastReportActivityAt = evAt;
+      if (ev.kind === 'reportviewingduration' && evAt > conn.lastViewingReportAt) {
+        conn.lastViewingReportAt = evAt;
+      }
+    }
     if (ev.kind === 'reportbbstaskstatus' && ev.phase === 'res' && ev.res) {
       const bbsOk = ev.res.errNo === 0 && ev.res.errorMessage === 'OK';
       if (bbsOk && typeof ev.res.totalPopcorn === 'number') {
         conn.pendingBbsReport = {
           totalPopcorn: ev.res.totalPopcorn,
+          watchAllTime: typeof ev.res.watchAllTime === 'number' ? ev.res.watchAllTime : null,
           nowDate: ev.res.nowDate || null,
           ok: true,
           at: ev.at || Date.now(),
@@ -1981,43 +2323,149 @@ async function runTick(force = false) {
     const keepAliveMs = Math.min(KEEPALIVE_INTERVAL_MS, intervalMs);
     let confirmedDialog = false;
     let ranPeriodicCompare = false;
-    if (bestDialog !== null) {
-      if (bestTag !== null && (conn.lastDialogCompareAt === 0 || now - conn.lastDialogCompareAt >= intervalMs)) {
-        conn.lastDialogCompareAt = now;
-        ranPeriodicCompare = true;
-        await runKeepAlive(conn, true);
-        log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m, open): tag=${bestTag}, dialog=${bestDialog}, diff=${Math.abs(bestTag - bestDialog)}`);
-      }
-    } else if (bestTag !== null && total > 0 && bestTagCid !== null) {
-      const dueByTimer = conn.lastDialogCompareAt > 0 && (now - conn.lastDialogCompareAt >= intervalMs);
-      const dueOnOverLimitStart = conn.lastDialogCompareAt === 0 && (bestTag >= popcornLimit || conn.pausedByLimit);
-      if (conn.lastDialogCompareAt === 0 && !dueOnOverLimitStart) {
-        conn.lastDialogCompareAt = now;
-        await runKeepAlive(conn, false);
-      } else if ((dueByTimer || dueOnOverLimitStart) && !conn.syncPlayCheck) {
-        await runKeepAlive(conn, true);
-        const probed = await probePopcornDialog(conn, bestTagCid);
-        const probedAt = Date.now();
-        if (probed && probed.dialogScore !== null) {
-          ranPeriodicCompare = true;
-          confirmedDialog = true;
-          conn.lastDialogCompareAt = probedAt;
-          if (probed.tagScore !== null) bestTag = probed.tagScore;
-          bestDialog = probed.dialogScore;
-          const cmpDiff = bestTag !== null ? Math.abs(bestTag - bestDialog) : 0;
-          log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m): tag=${bestTag}, dialog=${bestDialog}, diff=${cmpDiff}`);
-        } else {
-          const retryDelay = Math.min(60000, intervalMs);
-          conn.lastDialogCompareAt = probedAt - intervalMs + retryDelay;
-        }
-      }
-    }
-    if (!ranPeriodicCompare && now - conn.lastKeepAliveAt >= keepAliveMs) {
-      await runKeepAlive(conn, false);
-    }
+    let directHandled = false;
+    let directReloadTriggered = false;
+    let keepAliveRanThisTick = false;
+    const todayCst = cstDateString(now);
 
     const pendingBbs = conn.pendingBbsReport;
     conn.pendingBbsReport = null;
+    if (pendingBbs && pendingBbs.ok) {
+      conn.serverPopcorn = {
+        score: pendingBbs.totalPopcorn,
+        date: pendingBbs.nowDate || todayCst,
+        watchAll: pendingBbs.watchAllTime,
+        tagAtFetch: bestTag,
+        fetchedAt: pendingBbs.at || now,
+      };
+    }
+
+    if (total > 0 && conn.lastPeriodicReportAt === 0 && !conn.pausedByLimit && (bestTag === null || bestTag < popcornLimit)) {
+      conn.lastPeriodicReportAt = now;
+      if (!conn.lastViewingReportAt) conn.lastViewingReportAt = now;
+      if (conn.lastKeepAliveAt === 0) {
+        await runKeepAlive(conn, false);
+        keepAliveRanThisTick = true;
+      }
+    }
+
+    const duePeriodicReport = total > 0 && !conn.syncPlayCheck && (
+      conn.lastPeriodicReportAt === 0
+        ? (conn.pausedByLimit || (bestTag !== null && bestTag >= popcornLimit))
+        : (now - conn.lastPeriodicReportAt >= intervalMs)
+    );
+
+    if (duePeriodicReport) {
+      await runKeepAlive(conn, true);
+      keepAliveRanThisTick = true;
+      const isPausedCheck = Boolean(conn.pausedByLimit || (bestTag !== null && bestTag >= popcornLimit && bestDialog === null));
+      const lastActivityAt = Math.max(conn.lastViewingReportAt || 0, conn.lastReportActivityAt || 0);
+      const recentNaturalMs = lastActivityAt > 0 ? Math.max(0, now - lastActivityAt) : Infinity;
+
+      if (!isPausedCheck && conn.lastReportActivityAt > 0 && recentNaturalMs < (intervalMs - DIRECT_REPORT_RECENT_GRACE_MS)) {
+        conn.lastPeriodicReportAt = now;
+        conn.lastDialogCompareAt = now;
+        directHandled = true;
+        log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m direct-report skipped (recent natural report ${Math.round(recentNaturalMs / 1000)}s ago)`);
+      } else {
+        const mode = isPausedCheck ? 'probe' : 'earn';
+        let durationSec = 0;
+        if (mode === 'earn') {
+          const baseMs = conn.lastViewingReportAt || conn.lastPeriodicReportAt || conn.connectedAt || (now - intervalMs);
+          const rawElapsed = Math.round((now - baseMs) / 1000);
+          const maxElapsed = Math.min(900, Math.round(intervalMs / 1000) + 60);
+          durationSec = Math.min(Math.max(1, rawElapsed), maxElapsed);
+        }
+        const domInfo = await readDramaInfoAcrossContexts(conn, bestTagCid);
+        const showScore = bestDialog !== null
+          ? bestDialog
+          : (conn.serverPopcorn && conn.serverPopcorn.date === todayCst
+            ? conn.serverPopcorn.score
+            : (bestTag !== null ? bestTag : 0));
+        const dr = await runDirectReport(conn, mode, durationSec, showScore, domInfo);
+        const drAt = Date.now();
+        if (dr && dr.ok && typeof dr.totalPopcorn === 'number') {
+          directHandled = true;
+          conn.lastPeriodicReportAt = drAt;
+          conn.lastDialogCompareAt = drAt;
+          conn.lastReportActivityAt = drAt;
+          if (mode === 'earn') conn.lastViewingReportAt = drAt;
+          const drDate = dr.nowDate || cstDateString(drAt);
+          conn.serverPopcorn = {
+            score: dr.totalPopcorn,
+            date: drDate,
+            watchAll: dr.watchAllTime,
+            tagAtFetch: bestTag,
+            fetchedAt: drAt,
+          };
+          if (bestDialog === null) {
+            bestDialog = dr.totalPopcorn;
+            confirmedDialog = true;
+          }
+          conn.reloadToken += 1;
+          conn.lastFullScan = 0;
+          directReloadTriggered = true;
+          const viewNote = mode === 'earn' ? `, viewing=${dr.viewingOk ? 'ok' : (dr.viewingErr || 'fail')}` : '';
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m direct-report (${mode}, duration=${dr.durationSec}s, drama=${dr.dramaId || '-'}${viewNote}) ok msg=${dr.errorMessage || 'OK'} total=${dr.totalPopcorn} watchAll=${dr.watchAllTime} date=${drDate} (tag=${bestTag})`);
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m direct-report auto-reload (token=${conn.reloadToken})`);
+        } else {
+          const retryDelay = Math.min(60000, intervalMs);
+          conn.lastPeriodicReportAt = drAt - intervalMs + retryDelay;
+          const reason = (dr && (dr.reason || dr.raw || dr.errorMessage || dr.err)) || 'unknown';
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m direct-report (${mode}, duration=${durationSec}s) failed (${reason}), falling back`);
+        }
+      }
+    }
+
+    if (!directHandled) {
+      if (bestDialog !== null) {
+        if (bestTag !== null && (conn.lastDialogCompareAt === 0 || now - conn.lastDialogCompareAt >= intervalMs)) {
+          conn.lastDialogCompareAt = now;
+          conn.lastPeriodicReportAt = now;
+          ranPeriodicCompare = true;
+          if (!keepAliveRanThisTick) {
+            await runKeepAlive(conn, true);
+            keepAliveRanThisTick = true;
+          }
+          log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m, open): tag=${bestTag}, dialog=${bestDialog}, diff=${Math.abs(bestTag - bestDialog)}`);
+        }
+      } else if (bestTag !== null && total > 0 && bestTagCid !== null) {
+        const dueByTimer = conn.lastDialogCompareAt > 0 && (now - conn.lastDialogCompareAt >= intervalMs);
+        const dueOnOverLimitStart = conn.lastDialogCompareAt === 0 && (bestTag >= popcornLimit || conn.pausedByLimit);
+        if (conn.lastDialogCompareAt === 0 && !dueOnOverLimitStart) {
+          conn.lastDialogCompareAt = now;
+          if (!keepAliveRanThisTick) {
+            await runKeepAlive(conn, false);
+            keepAliveRanThisTick = true;
+          }
+        } else if ((dueByTimer || dueOnOverLimitStart) && !conn.syncPlayCheck) {
+          if (!keepAliveRanThisTick) {
+            await runKeepAlive(conn, true);
+            keepAliveRanThisTick = true;
+          }
+          const probed = await probePopcornDialog(conn, bestTagCid);
+          const probedAt = Date.now();
+          if (probed && probed.dialogScore !== null) {
+            ranPeriodicCompare = true;
+            confirmedDialog = true;
+            conn.lastDialogCompareAt = probedAt;
+            conn.lastPeriodicReportAt = probedAt;
+            if (probed.tagScore !== null) bestTag = probed.tagScore;
+            bestDialog = probed.dialogScore;
+            const cmpDiff = bestTag !== null ? Math.abs(bestTag - bestDialog) : 0;
+            log(`[miniapp:${conn.id}] slot=${conn.slot} popcorn compare (${syncIntervalMinutes}m): tag=${bestTag}, dialog=${bestDialog}, diff=${cmpDiff}`);
+          } else {
+            const retryDelay = Math.min(60000, intervalMs);
+            conn.lastDialogCompareAt = probedAt - intervalMs + retryDelay;
+            conn.lastPeriodicReportAt = probedAt - intervalMs + retryDelay;
+          }
+        }
+      }
+    }
+    if (!ranPeriodicCompare && !keepAliveRanThisTick && now - conn.lastKeepAliveAt >= keepAliveMs) {
+      await runKeepAlive(conn, false);
+    }
+
     if (!conn.syncPlayCheck && pendingBbs && pendingBbs.ok && bestDialog === null) {
       const serverUnderWhilePaused = pendingBbs.totalPopcorn < popcornLimit &&
         (conn.pausedByLimit || (bestTag !== null && bestTag >= popcornLimit));
@@ -2027,6 +2475,16 @@ async function runTick(force = false) {
         bestDialog = pendingBbs.totalPopcorn;
         confirmedDialog = true;
         log(`[miniapp:${conn.id}] slot=${conn.slot} reportbbstaskstatus sync total=${pendingBbs.totalPopcorn} (date=${pendingBbs.nowDate || '-'}, tag=${bestTag})`);
+      }
+    }
+
+    if (bestDialog === null && conn.serverPopcorn && conn.serverPopcorn.date === todayCst) {
+      const sp = conn.serverPopcorn;
+      const frozenOrLagging = bestTag === null || bestTag === sp.tagAtFetch || bestTag < sp.score;
+      if (!conn.pausedByLimit && frozenOrLagging && sp.score > (bestTag || 0)) {
+        bestDialog = sp.score;
+      } else if (conn.pausedByLimit && sp.score >= popcornLimit && (bestTag === null || bestTag < popcornLimit)) {
+        bestDialog = sp.score;
       }
     }
 
@@ -2040,6 +2498,7 @@ async function runTick(force = false) {
       };
     }
 
+    const wasPausedBeforeUpdate = conn.pausedByLimit;
     let actionNeeded = updatePopcornState(
       conn,
       bestPopcorn,
@@ -2048,6 +2507,12 @@ async function runTick(force = false) {
       RESET_CONFIRM_TICKS,
       { confirmedDialog, playingCount: conn.playingCount },
     );
+    if (wasPausedBeforeUpdate && !conn.pausedByLimit) {
+      conn.lastViewingReportAt = Date.now();
+    }
+    if (directReloadTriggered) {
+      actionNeeded = true;
+    }
 
     if (conn.syncPlayCheck) {
       if (!conn.pausedByLimit) {
@@ -2362,22 +2827,6 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && path === '/api/sync_interval') {
-      let body = {};
-      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const nextMinutes = clampSyncInterval(firstDefined(
-        url.searchParams.get('minutes'),
-        body.minutes,
-        body.syncIntervalMinutes,
-      ));
-      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
-      syncIntervalMinutes = nextMinutes;
-      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
-      await tick(true);
-      sendJson(res, 200, statusPayload());
-      return;
-    }
-
     if (req.method === 'GET' && path === '/api/health') {
       sendJson(res, 200, { ok: true, version: BRIDGE_VERSION, parentPid: PARENT_PID || null });
       return;
@@ -2394,22 +2843,6 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
-    if (req.method === 'POST' && path === '/api/sync_interval') {
-      let body = {};
-      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const nextMinutes = clampSyncInterval(firstDefined(
-        url.searchParams.get('minutes'),
-        body.minutes,
-        body.syncIntervalMinutes,
-      ));
-      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
-      syncIntervalMinutes = nextMinutes;
-      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
-      await tick(true);
-      sendJson(res, 200, statusPayload());
-      return;
-    }
-
     if (req.method === 'POST' && path === '/api/adjust') {
       let body = {};
       try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
@@ -2417,22 +2850,6 @@ const httpServer = http.createServer(async (req, res) => {
       const rate = clampRate(desiredRate + delta);
       if (rate === null) { sendJson(res, 400, { ok: false, error: 'invalid delta' }); return; }
       desiredRate = rate;
-      await tick(true);
-      sendJson(res, 200, statusPayload());
-      return;
-    }
-
-    if (req.method === 'POST' && path === '/api/sync_interval') {
-      let body = {};
-      try { body = JSON.parse(await readBody(req) || '{}'); } catch {}
-      const nextMinutes = clampSyncInterval(firstDefined(
-        url.searchParams.get('minutes'),
-        body.minutes,
-        body.syncIntervalMinutes,
-      ));
-      if (nextMinutes === null) { sendJson(res, 400, { ok: false, error: 'invalid minutes' }); return; }
-      syncIntervalMinutes = nextMinutes;
-      log(`[http] syncIntervalMinutes=${syncIntervalMinutes}`);
       await tick(true);
       sendJson(res, 200, statusPayload());
       return;
@@ -2542,11 +2959,13 @@ module.exports = {
   POPCORN_COMPARE_INTERVAL_MS,
   POPCORN_COMPARE_DIFF_THRESHOLD,
   KEEPALIVE_INTERVAL_MS,
+  DIRECT_REPORT_RECENT_GRACE_MS,
   SYNC_PULSE_PLAY_MS,
   SYNC_PULSE_PLAY_MAX_MS,
   SYNC_PULSE_WAIT_MS,
   SYNC_PLAY_FLUSH_MS,
   SYNC_PLAY_TIMEOUT_MS,
+  cstDateString,
   clampPopcornLimit,
   clampSyncInterval,
   MiniappConnection,
@@ -2558,9 +2977,13 @@ module.exports = {
   installNetMonitorExpression,
   drainNetEventsExpression,
   keepAliveExpression,
+  readDramaInfoExpression,
+  directReportPopcornExpression,
   probePopcornDialog,
   assignTargetSlot,
   updatePopcornState,
+  runTick,
+  miniapps,
   windowSnapshots,
   statusPayload,
 };
