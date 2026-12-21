@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 22;
+const BRIDGE_VERSION = 23;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -25,6 +25,9 @@ const POPCORN_COMPARE_INTERVAL_MS = DEFAULT_SYNC_INTERVAL_MINUTES * 60 * 1000;
 const POPCORN_COMPARE_DIFF_THRESHOLD = 1000;
 const KEEPALIVE_INTERVAL_MS = 10 * 60 * 1000;
 const DIRECT_REPORT_RECENT_GRACE_MS = 15 * 1000;
+const BG_ZERO_LOG_INTERVAL_MS = 30 * 1000;
+const STUCK_BG_RELOAD_AFTER_MS = 45 * 1000;
+const STUCK_BG_RELOAD_COOLDOWN_MS = 120 * 1000;
 const SYNC_PULSE_PLAY_MS = 2500;
 const SYNC_PULSE_PLAY_MAX_MS = 5000;
 const SYNC_PULSE_WAIT_MS = 4000;
@@ -168,6 +171,10 @@ class MiniappConnection {
     this.lastSeen = Date.now();
     this.ready = false;
     this.lastLoggedPlaying = null;
+    this.stuckBgZeroSince = 0;
+    this.lastBgZeroLogAt = 0;
+    this.bgZeroSuppressedCount = 0;
+    this.lastStuckReloadAt = 0;
   }
 
   sendCdp(method, params, timeoutMs = 2500) {
@@ -2500,7 +2507,9 @@ async function runTick(force = false) {
     if (duePeriodicReport) {
       await runKeepAlive(conn, true);
       keepAliveRanThisTick = true;
-      const isPausedCheck = Boolean(conn.pausedByLimit || (bestTag !== null && bestTag >= popcornLimit && bestDialog === null));
+      const knownUnderLimitToday = (conn.staleTagBaseline !== null && conn.dialogAtStaleBaseline !== null && conn.dialogAtStaleBaseline < popcornLimit) ||
+        (conn.serverPopcorn && conn.serverPopcorn.date === todayCst && conn.serverPopcorn.score < popcornLimit);
+      const isPausedCheck = Boolean(conn.pausedByLimit || (!knownUnderLimitToday && bestTag !== null && bestTag >= popcornLimit && bestDialog === null));
       const lastActivityAt = Math.max(conn.lastViewingReportAt || 0, conn.lastReportActivityAt || 0);
       const recentNaturalMs = lastActivityAt > 0 ? Math.max(0, now - lastActivityAt) : Infinity;
 
@@ -2790,8 +2799,44 @@ async function runTick(force = false) {
       }
     }
 
-    if (bgResumedTotal > 0) {
-      log(`[miniapp:${conn.id}] slot=${conn.slot} bg-resume (${bgResumedTotal}x, playing=${conn.playingCount}/${conn.videoCount}, hidden=${videoHidden})`);
+    const isStuckHiddenZero = conn.videoCount > 0 && conn.playingCount === 0 && !conn.pausedByLimit && videoHidden === true;
+    const nowLog = Date.now();
+    if (isStuckHiddenZero) {
+      if (!conn.stuckBgZeroSince) conn.stuckBgZeroSince = nowLog;
+      if (bgResumedTotal > 0) {
+        if (conn.lastBgZeroLogAt === 0 || nowLog - conn.lastBgZeroLogAt >= BG_ZERO_LOG_INTERVAL_MS) {
+          const suppressedNote = conn.bgZeroSuppressedCount > 0 ? `, suppressed=${conn.bgZeroSuppressedCount}` : '';
+          log(`[miniapp:${conn.id}] slot=${conn.slot} bg-resume (${bgResumedTotal}x, playing=0/${conn.videoCount}, hidden=true${suppressedNote})`);
+          conn.lastBgZeroLogAt = nowLog;
+          conn.bgZeroSuppressedCount = 0;
+        } else {
+          conn.bgZeroSuppressedCount += bgResumedTotal;
+        }
+      }
+      if (!directReloadTriggered && !conn.syncPlayCheck &&
+          nowLog - conn.stuckBgZeroSince >= STUCK_BG_RELOAD_AFTER_MS &&
+          nowLog - conn.lastStuckReloadAt >= STUCK_BG_RELOAD_COOLDOWN_MS) {
+        conn.lastStuckReloadAt = nowLog;
+        conn.reloadToken += 1;
+        conn.lastFullScan = 0;
+        const stuckSec = Math.round((nowLog - conn.stuckBgZeroSince) / 1000);
+        log(`[miniapp:${conn.id}] slot=${conn.slot} stuck playing=0/${conn.videoCount} (hidden=true) for ${stuckSec}s, auto-reloading (token=${conn.reloadToken})`);
+        const retryCtxs = Array.from(new Set([...conn.videoCtx, ...conn.popcornCtx]));
+        if (retryCtxs.length > 0) {
+          const retried = await Promise.all(retryCtxs.map((cid) => evaluateAgent(conn, cid)));
+          conn.playingCount = retried.reduce((sum, r) => sum + (r.ok && r.playing > 0 ? r.playing : 0), 0);
+          for (const r of retried) {
+            if (r.ok && r.count > 0 && r.hidden !== null) videoHidden = r.hidden;
+          }
+        }
+      }
+    } else {
+      conn.stuckBgZeroSince = 0;
+      conn.lastBgZeroLogAt = 0;
+      conn.bgZeroSuppressedCount = 0;
+      if (bgResumedTotal > 0) {
+        log(`[miniapp:${conn.id}] slot=${conn.slot} bg-resume (${bgResumedTotal}x, playing=${conn.playingCount}/${conn.videoCount}, hidden=${videoHidden})`);
+      }
     }
     if (conn.videoCount > 0) {
       const isPlayingNow = conn.playingCount > 0;
@@ -3122,6 +3167,9 @@ module.exports = {
   POPCORN_COMPARE_DIFF_THRESHOLD,
   KEEPALIVE_INTERVAL_MS,
   DIRECT_REPORT_RECENT_GRACE_MS,
+  BG_ZERO_LOG_INTERVAL_MS,
+  STUCK_BG_RELOAD_AFTER_MS,
+  STUCK_BG_RELOAD_COOLDOWN_MS,
   SYNC_PULSE_PLAY_MS,
   SYNC_PULSE_PLAY_MAX_MS,
   SYNC_PULSE_WAIT_MS,
