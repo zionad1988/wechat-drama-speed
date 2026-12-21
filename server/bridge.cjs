@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 21;
+const BRIDGE_VERSION = 22;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -496,6 +496,148 @@ function closePopcornDialogExpression() {
     dispatchTap(mask, 0.1);
     return { stillOpen: true };
   })()`;
+}
+
+function cycleEpisodesExpression(firstSerial = 2, secondSerial = 1) {
+  const firstStr = JSON.stringify(String(firstSerial));
+  const secondStr = JSON.stringify(String(secondSerial));
+  const firstNum = Math.floor(Number(firstSerial)) || 0;
+  const secondNum = Math.floor(Number(secondSerial)) || 0;
+  return `(function(){
+    if (typeof document === 'undefined' || !document.body) {
+      return Promise.resolve({ ok: false, reason: 'no-document' });
+    }
+    ${DISPATCH_TAP_JS}
+    function wait(ms) {
+      return new Promise(function(resolve) { setTimeout(resolve, ms); });
+    }
+    function waitFor(fn, maxMs, stepMs) {
+      var start = Date.now();
+      return new Promise(function(resolve) {
+        function check() {
+          var val = null;
+          try { val = fn(); } catch (e) {}
+          if (val || Date.now() - start >= maxMs) {
+            resolve(val);
+            return;
+          }
+          setTimeout(check, stepMs);
+        }
+        check();
+      });
+    }
+    function getBodyData() {
+      return document.body && document.body.__wxElement && document.body.__wxElement.data ? document.body.__wxElement.data : null;
+    }
+    function readSerialNo() {
+      var bd = getBodyData();
+      return (bd && typeof bd.serialNo === 'number' && isFinite(bd.serialNo)) ? Math.floor(bd.serialNo) : null;
+    }
+    function findSerialItem(targetStr) {
+      var dlg = document.querySelector('wx-select-drama-dialog');
+      if (!dlg) return null;
+      var items = dlg.querySelectorAll('wx-view');
+      for (var i = 0; i < items.length; i++) {
+        var el = items[i];
+        var cls = typeof el.className === 'string' ? el.className : '';
+        if (cls.indexOf('drama-dialog--serial-item') === -1) continue;
+        if (cls.indexOf('drama-dialog--serial-item-inner') !== -1) continue;
+        if ((el.textContent || '').trim() === targetStr) return el;
+      }
+      return null;
+    }
+    function isEpDialogOpen() {
+      var bd = getBodyData();
+      if (bd && typeof bd.showSelectDramaDialog === 'boolean') return bd.showSelectDramaDialog;
+      return !!findSerialItem(${firstStr}) || !!findSerialItem(${secondStr});
+    }
+    function closeIfOpen() {
+      if (!isEpDialogOpen()) return Promise.resolve(false);
+      var dlg = document.querySelector('wx-select-drama-dialog');
+      var mask = dlg && (dlg.querySelector('[class*="mask"]') || dlg.querySelector('[class*="close"]'));
+      if (mask) dispatchTap(mask);
+      return waitFor(function(){ return !isEpDialogOpen(); }, 600, 120).then(function(closed){ return !!closed; });
+    }
+    function openAndFind(targetStr) {
+      var found = isEpDialogOpen() ? findSerialItem(targetStr) : null;
+      if (found) return Promise.resolve(found);
+      var ext = document.querySelector('.playlet-drama-ext');
+      if (!ext) return Promise.resolve(null);
+      if (!isEpDialogOpen()) dispatchTap(ext);
+      return waitFor(function(){ return findSerialItem(targetStr); }, 1200, 120);
+    }
+    function selectOne(targetStr, targetNum, settleMs) {
+      return openAndFind(targetStr).then(function(item) {
+        if (!item) return { tapped: false, serialNo: readSerialNo() };
+        dispatchTap(item);
+        return waitFor(function(){ return readSerialNo() === targetNum; }, 1500, 120).then(function() {
+          return wait(settleMs);
+        }).then(function() {
+          return { tapped: true, serialNo: readSerialNo() };
+        });
+      });
+    }
+
+    var extEntry = document.querySelector('.playlet-drama-ext');
+    if (!extEntry && !isEpDialogOpen()) {
+      return Promise.resolve({ ok: false, reason: 'no-ep-entry' });
+    }
+    var initialSerial = readSerialNo();
+    var firstRes = null;
+    var secondRes = null;
+    return selectOne(${firstStr}, ${firstNum}, 350).then(function(r1) {
+      firstRes = r1;
+      if (!r1.tapped) {
+        return closeIfOpen().then(function() {
+          return { ok: false, reason: 'no-ep-' + ${firstStr}, initialSerial: initialSerial, afterFirst: r1.serialNo, afterSecond: null, dialogOpen: isEpDialogOpen() };
+        });
+      }
+      return selectOne(${secondStr}, ${secondNum}, 250).then(function(r2) {
+        secondRes = r2;
+        return closeIfOpen().then(function() {
+          var serialOk = (firstRes.serialNo === null && secondRes.serialNo === null) ||
+            (firstRes.serialNo === ${firstNum} && secondRes.serialNo === ${secondNum});
+          return {
+            ok: !!(r2.tapped && serialOk),
+            reason: !r2.tapped ? ('no-ep-' + ${secondStr}) : (serialOk ? 'ok' : 'serial-mismatch'),
+            initialSerial: initialSerial,
+            afterFirst: firstRes.serialNo,
+            afterSecond: secondRes.serialNo,
+            dialogOpen: isEpDialogOpen()
+          };
+        });
+      });
+    });
+  })()`;
+}
+
+async function cycleEpisodesTwoThenOne(conn, primaryCid) {
+  const candidates = [];
+  if (primaryCid !== null && primaryCid !== undefined) candidates.push(primaryCid);
+  for (const cid of [...conn.videoCtx, ...conn.popcornCtx]) {
+    if (!candidates.includes(cid)) candidates.push(cid);
+  }
+  if (candidates.length === 0) return { ok: false, reason: 'no-ctx' };
+  const expr = cycleEpisodesExpression(2, 1);
+  let lastFail = null;
+  for (const cid of candidates) {
+    const r = await conn.evaluate(expr, cid, 7500);
+    if (!r.ok) {
+      lastFail = { ok: false, reason: r.error || 'eval-failed' };
+      continue;
+    }
+    const val = r.value;
+    if (!val || typeof val !== 'object') {
+      lastFail = { ok: false, reason: 'empty-result' };
+      continue;
+    }
+    if (val.reason === 'no-ep-entry' || val.reason === 'no-document') {
+      lastFail = val;
+      continue;
+    }
+    return val;
+  }
+  return lastFail || { ok: false, reason: 'no-ep-entry' };
 }
 
 function agentExpression(rate, loop, mute, forcePause = false, resumeToken = 0, reloadToken = 0) {
@@ -2626,6 +2768,26 @@ async function runTick(force = false) {
           if (r.ok && r.bgResumed > 0) bgResumedTotal += r.bgResumed;
         }
       }
+      if (directReloadTriggered) {
+        await sleep(1000);
+        const cyc = await cycleEpisodesTwoThenOne(conn, bestTagCid);
+        if (cyc && cyc.ok) {
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m auto-reload episode cycle 2->1 ok (initial=${cyc.initialSerial}, afterFirst=${cyc.afterFirst}, afterSecond=${cyc.afterSecond})`);
+        } else {
+          const reason = (cyc && cyc.reason) || 'unknown';
+          log(`[miniapp:${conn.id}] slot=${conn.slot} ${syncIntervalMinutes}m auto-reload episode cycle 2->1 failed (${reason}, afterFirst=${cyc ? cyc.afterFirst : null}, afterSecond=${cyc ? cyc.afterSecond : null})`);
+        }
+        if (!conn.pausedByLimit) bumpResumeToken(conn);
+        conn.lastFullScan = 0;
+        if (actionContexts.length > 0) {
+          const afterCycle = await Promise.all(actionContexts.map((cid) => evaluateAgent(conn, cid)));
+          conn.playingCount = afterCycle.reduce((sum, r) => sum + (r.ok && r.playing > 0 ? r.playing : 0), 0);
+          for (const r of afterCycle) {
+            if (r.ok && r.count > 0 && r.hidden !== null) videoHidden = r.hidden;
+            if (r.ok && r.bgResumed > 0) bgResumedTotal += r.bgResumed;
+          }
+        }
+      }
     }
 
     if (bgResumedTotal > 0) {
@@ -2973,6 +3135,8 @@ module.exports = {
   readPopcornOnlyExpression,
   openPopcornDialogExpression,
   closePopcornDialogExpression,
+  cycleEpisodesExpression,
+  cycleEpisodesTwoThenOne,
   serviceContextProbeExpression,
   installNetMonitorExpression,
   drainNetEventsExpression,
