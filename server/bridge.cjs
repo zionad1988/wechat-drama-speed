@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 23;
+const BRIDGE_VERSION = 24;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -136,6 +136,8 @@ class MiniappConnection {
     this.deviceVersion = '';
     this.appInfoCheckedAt = 0;
     this.connectedAt = Date.now();
+    this.launchAt = 0;
+    this.launchAtCheckedAt = 0;
     this.mainCtx = null;
     this.appServiceCtx = null;
     this.serviceCtxCheckedAt = 0;
@@ -1856,6 +1858,7 @@ function keepAliveExpression() {
 async function identifyServiceContexts(conn) {
   if (conn.mainCtx !== null && conn.appServiceCtx !== null) {
     await ensureAppRuntimeInfo(conn);
+    await ensureLaunchTimestamp(conn);
     return;
   }
   const now = Date.now();
@@ -1879,6 +1882,26 @@ async function identifyServiceContexts(conn) {
     }
   }
   await ensureAppRuntimeInfo(conn);
+  await ensureLaunchTimestamp(conn);
+}
+
+async function ensureLaunchTimestamp(conn) {
+  if (conn.mainCtx === null || conn.launchAt > 0) return;
+  const now = Date.now();
+  if (now - conn.launchAtCheckedAt < 10000) return;
+  conn.launchAtCheckedAt = now;
+  const expr = "(function(){try{var l=typeof __wxConfig!=='undefined'&&__wxConfig&&__wxConfig.appLaunchInfo;var ts=l&&Number(l.clickTimestamp);return (ts&&isFinite(ts)&&ts>0)?Math.floor(ts):0;}catch(e){return 0;}})()";
+  const r = await conn.evaluate(expr, conn.mainCtx, 1000);
+  if (!r.ok) {
+    if (r.error && r.error.includes('Cannot find context')) {
+      conn.mainCtx = null;
+      conn.netHookInstalled = false;
+    }
+    return;
+  }
+  if (typeof r.value === 'number' && Number.isFinite(r.value) && r.value > 0) {
+    conn.launchAt = Math.floor(r.value);
+  }
 }
 
 async function ensureAppRuntimeInfo(conn) {
@@ -2886,24 +2909,31 @@ function tick(force = false) {
 }
 
 function windowSnapshots() {
+  const now = Date.now();
   const targets = Array.from(miniapps)
     .filter(isTarget)
     .sort((a, b) => (a.connSeq || 0) - (b.connSeq || 0));
-  return targets.map((c, idx) => ({
-    id: c.id,
-    slot: idx + 1,
-    videos: c.videoCount || 0,
-    playing: c.playingCount || 0,
-    popcorn: c.popcornScore,
-    popcornSource: c.popcornSource,
-    tagPopcorn: c.tagPopcornScore,
-    dialogPopcorn: c.lastDialogCompareScore,
-    lastCompareAt: c.lastDialogCompareAt || null,
-    pausedByLimit: !!(c.pausedByLimit && (!c.syncPlayCheck || c.syncPlayCheck.flushing)),
-    syncChecking: !!c.syncPlayCheck,
-    userNickname: c.userNickname || null,
-    userAvatarUrl: c.userAvatarUrl || null,
-  }));
+  return targets.map((c, idx) => {
+    const startedAt = c.launchAt || c.connectedAt || null;
+    const uptimeSec = startedAt ? Math.max(0, Math.floor((now - startedAt) / 1000)) : null;
+    return {
+      id: c.id,
+      slot: idx + 1,
+      videos: c.videoCount || 0,
+      playing: c.playingCount || 0,
+      popcorn: c.popcornScore,
+      popcornSource: c.popcornSource,
+      tagPopcorn: c.tagPopcornScore,
+      dialogPopcorn: c.lastDialogCompareScore,
+      lastCompareAt: c.lastDialogCompareAt || null,
+      startedAt,
+      uptimeSec,
+      pausedByLimit: !!(c.pausedByLimit && (!c.syncPlayCheck || c.syncPlayCheck.flushing)),
+      syncChecking: !!c.syncPlayCheck,
+      userNickname: c.userNickname || null,
+      userAvatarUrl: c.userAvatarUrl || null,
+    };
+  });
 }
 
 function statusPayload() {

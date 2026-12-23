@@ -32,7 +32,7 @@ APP_NAME = "绿泡泡短剧助手"
 ICO_PATH = os.path.join(ASSETS_DIR, "app.ico")
 PNG_PATH = os.path.join(ASSETS_DIR, "app.png")
 HTTP_BASE = "http://127.0.0.1:62010"
-BRIDGE_VERSION = 23
+BRIDGE_VERSION = 24
 RATE_MIN, RATE_MAX = 0.01, 10.0
 DEFAULT_RATE = 1.0
 DEFAULT_LOOP = True
@@ -1080,6 +1080,25 @@ def clamp_sync_interval(value, fallback=DEFAULT_SYNC_INTERVAL_MINUTES):
     if n != n or n in (float("inf"), float("-inf")):
         return fallback
     return max(SYNC_INTERVAL_MIN, min(SYNC_INTERVAL_MAX, int(n)))
+
+
+def format_uptime(seconds):
+    try:
+        total = int(seconds)
+    except Exception:
+        return ""
+    if total < 0:
+        return ""
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    if days > 0:
+        return "%d天%d时%d分" % (days, hours, mins)
+    if hours > 0:
+        return "%d时%d分" % (hours, mins)
+    if mins > 0:
+        return "%d分%d秒" % (mins, secs)
+    return "%d秒" % secs
 
 
 def api(path, method="GET", payload=None, timeout=4.5):
@@ -3157,6 +3176,16 @@ class App:
                     state_txt = "已暂停"
                     fg = COLORS["muted"]
                 text = "%s：%d / %.2f%%（%s）" % (short_name, score, pct, state_txt)
+                uptime_txt = ""
+                if w.get("uptimeSec") is not None:
+                    uptime_txt = format_uptime(w.get("uptimeSec"))
+                elif w.get("startedAt"):
+                    try:
+                        uptime_txt = format_uptime(max(0, int(time.time() - float(w["startedAt"]) / 1000.0)))
+                    except Exception:
+                        uptime_txt = ""
+                if uptime_txt:
+                    text = "%s %s" % (text, uptime_txt)
             photo = self._get_tk_avatar(avatar_path)
             if photo is not None:
                 lbl.configure(image=photo, compound="left", text=" " + text, fg=fg, cursor="hand2")
