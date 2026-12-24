@@ -1155,6 +1155,7 @@ def _candidate_node_paths():
             seen.add(norm)
             candidates.append(path)
 
+    add(os.path.join(ROOT, "runtime", "node", "node.exe"))
     add(shutil.which("node"))
     env = os.environ
     for base in (
@@ -4112,8 +4113,19 @@ def _prepare_branded_exe(pythonw_path):
     return dest
 
 
+def _is_portable_runtime():
+    try:
+        exe_abs = os.path.normcase(os.path.abspath(sys.executable))
+        runtime_dir = os.path.normcase(os.path.abspath(os.path.join(ROOT, "runtime")))
+        return exe_abs.startswith(runtime_dir + os.sep)
+    except Exception:
+        return False
+
+
 def _relaunch_branded():
     if os.path.basename(sys.executable) == APP_NAME + ".exe":
+        return False
+    if _is_portable_runtime():
         return False
     base = os.path.basename(sys.executable).lower()
     if base.startswith("python") and not base.startswith("pythonw"):

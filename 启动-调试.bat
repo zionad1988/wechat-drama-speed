@@ -18,6 +18,13 @@ exit /b 0
 set "PY="
 set "PY_ANY="
 set "ALLOW_STORE=0"
+if exist "%~dp0runtime\python\python.exe" (
+    set "PYTHONHOME="
+    set "PYTHONPATH="
+    set "PYTHONNOUSERSITE=1"
+    call :check_py "%~dp0runtime\python\python.exe"
+)
+if defined PY exit /b 0
 if exist "%~dp0.venv\Scripts\python.exe" call :check_py "%~dp0.venv\Scripts\python.exe"
 if defined PY exit /b 0
 if exist "%~dp0venv\Scripts\python.exe" call :check_py "%~dp0venv\Scripts\python.exe"

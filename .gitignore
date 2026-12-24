@@ -3,4 +3,6 @@ __pycache__/
 *.pyc
 logs/
 data/
+runtime/
+dist/
 绿泡泡短剧助手.exe

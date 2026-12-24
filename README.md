@@ -150,7 +150,12 @@ npm install
 
 ## 使用指南
 
-### 启动步骤
+### 开箱即跑（推荐：便携版）
+1. 前往 GitHub Releases 下载最新便携包（`wechat-drama-speed-v1.25.0-win-x64-portable.zip`），已内置便携 `Python`（含 `tkinter`、`frida`、`psutil`、`pywin32`）、`Node.js` 与 `node_modules`，**无需自行安装 Python 或 Node.js**。
+2. 解压到任意英文或中文路径（避免放进受保护的 `Program Files`），确保 PC 微信已登录。
+3. 双击 **[启动.bat](启动.bat)**（日常无控制台）或 **[启动-调试.bat](启动-调试.bat)**（保留控制台输出）即可运行；如需自行打包便携版，可执行 `powershell -ExecutionPolicy Bypass -File scripts/build_portable.ps1`。
+
+### 源码启动步骤
 1. 登录 PC 微信。
 2. 双击 **[启动.bat](启动.bat)**（日常使用，无控制台窗口）或 **[启动-调试.bat](启动-调试.bat)**（带控制台输出，便于排查）。
    - 若微信以管理员权限运行，会弹出 UAC 提权确认框，点击「允许」。
@@ -254,6 +259,7 @@ server/third-party/             微信 RemoteDebug 协议编解码实现（来�
 frida/hook_nofilter.js          WMPF 调试钩子（兼容新旧版本）
 frida/autodetect_win32.js       新版本 WMPF 偏移自动探测脚本
 frida/addresses.*.json          各 WMPF 版本偏移缓存（如 14315 / 26514）
+scripts/build_portable.ps1    绿色便携包构建脚本（内置 Python + Node.js 并自动冒烟校验）
 licenses/                       第三方开源许可证（WMPFDebugger GPLv2）
 data/                           用户配置与账号头像缓存（运行时生成，已忽略）
 logs/                           运行日志（app.log / bridge.log，运行时生成，已忽略）
@@ -262,6 +268,7 @@ logs/                           运行日志（app.log / bridge.log，运行时�
 ## 更新日志
 
 - **2026-12-24**：
+  - 新增绿色便携版方案：`启动.bat` / `启动-调试.bat` 与 `app/main.py` 优先使用内置 `runtime/python` 与 `runtime/node/node.exe`（便携模式下跳过品牌 exe 拷贝），新增 `scripts/build_portable.ps1` 构建脚本并发布至 GitHub Releases
   - 完善项目文档：新增整体架构图、脚本设计说明、新旧版本兼容性对比、完整使用指南、HTTP API/环境变量表与日志排查速查
   - 兼容「绿泡泡短剧」小程序 **`2.6.1`** 新版压缩类名前缀（如 `BS--*`、`BW--*`、`BD--*`、`BN--*`）与空 `__wxElement.data`（补齐 `.playlet-drama-ext .current-serialno` 集数回退与 `is_logged_in` / `visited_id` 继承），保留旧版 `2.5.3` 兼容（`BRIDGE_VERSION = 25`）
   - 兼容微信 **`4.2.1.11`** 新版外层启动器 `RadiumWMPF\WeChatAppEx.exe`（新增 `--flue-runtime-dir` 命令行解析与 Frida `flue.dll` 模块路径兜底识别），完整保留旧版本兼容
