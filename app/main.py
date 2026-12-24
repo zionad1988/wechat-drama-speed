@@ -1520,11 +1520,112 @@ class Injector(threading.Thread):
             out.append(int(pid))
         return out
 
+    @staticmethod
+    def _version_from_path(path):
+        if not path:
+            return 0
+        lower = path.lower()
+        idx = lower.find("radiumwmpf")
+        if idx != -1:
+            tail = path[idx + len("radiumwmpf"):]
+            m = re.search(r"[\\/](\d+)(?:[\\/]|$)", tail)
+            if m:
+                return int(m.group(1))
+            m = re.search(r"(\d+)", tail)
+            return int(m.group(1)) if m else 0
+        m = re.search(r"(\d+)", path)
+        return int(m.group(1)) if m else 0
+
+    @classmethod
+    def _version_from_cmdline(cls, cmdline):
+        if not cmdline:
+            return 0
+        for i, arg in enumerate(cmdline):
+            text = str(arg or "").strip()
+            low = text.lower()
+            if low.startswith("--flue-runtime-dir="):
+                val = text.split("=", 1)[1].strip().strip('"')
+                ver = cls._version_from_path(val)
+                if ver > 0:
+                    return ver
+            elif low == "--flue-runtime-dir" and i + 1 < len(cmdline):
+                val = str(cmdline[i + 1] or "").strip().strip('"')
+                ver = cls._version_from_path(val)
+                if ver > 0:
+                    return ver
+        for arg in cmdline:
+            text = str(arg or "")
+            if "radiumwmpf" in text.lower():
+                ver = cls._version_from_path(text)
+                if ver > 0:
+                    return ver
+        return 0
+
     def version_for(self, pid):
         exe = _process_image_path(pid)
-        tail = exe.split("RadiumWMPF", 1)[-1] if "RadiumWMPF" in exe else exe
-        m = re.search(r"(\d+)", tail)
-        return int(m.group(1)) if m else 0
+        ver = self._version_from_path(exe)
+        if ver > 0:
+            return ver
+        try:
+            cmdline = self.psutil.Process(int(pid)).cmdline()
+        except Exception:
+            cmdline = None
+        return self._version_from_cmdline(cmdline)
+
+    def _detect_version_from_session(self, session):
+        probe_src = (
+            "(function(){"
+            "var names=['flue.dll','WeChatAppEx.exe','WeChatAppEx','WeChatAppEx Framework'];"
+            "var tries=0;"
+            "function check(){"
+            "for(var i=0;i<names.length;i++){"
+            "var m=Process.findModuleByName(names[i]);"
+            "if(m&&m.path){"
+            "var ml=m.path.toLowerCase();"
+            "if(/radiumwmpf[\\\\/]+\\d+/.test(ml)||ml.indexOf('radiumwmpf')===-1||tries>=25){"
+            "send({type:'wmpf-module-path',name:m.name,path:m.path});"
+            "return;"
+            "}"
+            "}"
+            "}"
+            "tries++;"
+            "if(tries>=25){send({type:'wmpf-module-path',name:'',path:''});return;}"
+            "setTimeout(check,100);"
+            "}"
+            "check();"
+            "})();"
+        )
+        state = {"done": False, "path": "", "name": ""}
+
+        def on_msg(message, data):
+            payload = message.get("payload")
+            if isinstance(payload, dict) and payload.get("type") == "wmpf-module-path":
+                state["name"] = str(payload.get("name") or "")
+                state["path"] = str(payload.get("path") or "")
+                state["done"] = True
+            elif message.get("type") == "error":
+                state["done"] = True
+
+        script = None
+        try:
+            script = session.create_script(probe_src)
+            script.on("message", on_msg)
+            script.load()
+            deadline = time.time() + 3.2
+            while not state["done"] and time.time() < deadline and not self.stop_event.is_set():
+                self.stop_event.wait(0.05)
+        except Exception as e:
+            log("module version probe error:", e)
+        finally:
+            if script is not None:
+                try:
+                    script.unload()
+                except Exception:
+                    pass
+        ver = self._version_from_path(state["path"])
+        if ver > 0:
+            log("resolved wmpf version from module", state["name"], state["path"], "->", ver)
+        return ver
 
     @staticmethod
     def _is_valid_offset_config(cfg):
@@ -1601,6 +1702,11 @@ class Injector(threading.Thread):
             phase_t = time.perf_counter()
             session = self.frida.get_local_device().attach(pid)
             log("timing attach pid=%d ms=%.0f" % (pid, (time.perf_counter() - phase_t) * 1000))
+            if version <= 0:
+                phase = "version-probe"
+                phase_t = time.perf_counter()
+                version = self._detect_version_from_session(session)
+                log("timing version-probe pid=%d wmpf=%d ms=%.0f" % (pid, version, (time.perf_counter() - phase_t) * 1000))
             cfg = self.load_config_for(session, version)
             source = self._hook_source_text().replace("@@CONFIG@@", json.dumps(cfg, ensure_ascii=False))
             script = session.create_script(source)
