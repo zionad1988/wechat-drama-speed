@@ -796,9 +796,10 @@ const detectModern = (module, functions, xrefs, loadStart) => {
         throw new Error("OnLoadStart and Start remote-debug fields disagree");
     }
 
-    const launchExpression = loadExpression(argumentExpression(0), startGuard.rootOffsets[0]);
-    const appIdOffset = recoverAppIdOffset(loadInstructions, launchExpression);
-    const websocketUrlOffset = recoverWebSocketUrlOffset(startInstructions, launchExpression);
+    const loadLaunchExpression = loadExpression(argumentExpression(0), loadGuard.rootOffsets[0]);
+    const startLaunchExpression = loadExpression(argumentExpression(0), startGuard.rootOffsets[0]);
+    const appIdOffset = recoverAppIdOffset(loadInstructions, loadLaunchExpression);
+    const websocketUrlOffset = recoverWebSocketUrlOffset(startInstructions, startLaunchExpression);
     assertFieldOffset("appId string", appIdOffset, 8);
     assertFieldOffset("scene", startGuard.sceneOffset, 4);
     assertFieldOffset("remote debug mode", startGuard.modeOffset, 4);
