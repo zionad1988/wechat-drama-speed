@@ -98,6 +98,7 @@ logs/                    运行日志（运行时生成，已忽略）
 ## 更新日志
 
 - **2026-12-24**：
+  - 兼容「绿泡泡短剧」小程序 **`2.6.1`** 新版压缩类名前缀（如 `BS--ellipsis` / `BS--number` / `BS--tag-cnt`、`BW--third-biz-detail-panel` / `BW--label` / `BW--number`、`BD--mask`、`BN--serial-item`），同时兼容旧版 `2.5.3` 与未来任意前缀；针对 `2.6.1` 中 `body.__wxElement.data` 为空的情况，补齐从 `.playlet-drama-ext .current-serialno` 解析当前集数与弹窗状态兜底；`directReportPopcornExpression` 同步继承自然上报的 `is_logged_in` 与 `visited_id`
   - 兼容微信 `4.2.1.11` 等新版启动器（直接运行 `RadiumWMPF\WeChatAppEx.exe` 并通过 `--flue-runtime-dir` 传入版本号目录），新增命令行参数解析与 Frida 已加载模块（如 `flue.dll`）路径兜底探测，完整保留旧版本（如 `14315`、`26514` 直接路径启动）兼容性
 - **2026-12-23**：
   - 「积分进度」模块各窗口的 `（播放中）` / `（已暂停）` 状态后新增窗口连续运行时间显示（基于小程序 `clickTimestamp`，缺失时回退连接时间，格式如 `1天22时59分`）

@@ -8,7 +8,7 @@ const proto = require('./third-party/WARemoteDebugProtobuf.js');
 const DEBUG_PORT = Number(process.env.GB_DEBUG_PORT || 9421);
 const CDP_PORT = Number(process.env.GB_CDP_PORT || 62000);
 const HTTP_PORT = Number(process.env.GB_HTTP_PORT || 62010);
-const BRIDGE_VERSION = 24;
+const BRIDGE_VERSION = 25;
 const PARENT_PID = Number(process.env.GB_PARENT_PID || 0);
 const TARGET_APPID = 'wx404dde55fb12df78'; // 绿泡泡短剧
 const MIN_RATE = 0.01;
@@ -345,18 +345,36 @@ const POPCORN_READERS_JS = `
       var n = Number(s);
       return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
     }
+    function queryFirst(root, sels) {
+      if (!root || !root.querySelector) return null;
+      for (var i = 0; i < sels.length; i++) {
+        var el = root.querySelector(sels[i]);
+        if (el) return el;
+      }
+      return null;
+    }
+    function queryAllFirst(root, sels) {
+      if (!root || !root.querySelectorAll) return [];
+      for (var i = 0; i < sels.length; i++) {
+        var els = root.querySelectorAll(sels[i]);
+        if (els && els.length > 0) return els;
+      }
+      return [];
+    }
     function readTagPopcorn() {
       if (typeof document === 'undefined') return null;
       var tags = document.querySelectorAll('wx-third-biz-tag');
       for (var i = 0; i < tags.length; i++) {
         var tag = tags[i];
-        var labelEl = tag.querySelector('.biz-tag--ellipsis');
+        var labelEl = queryFirst(tag, ['.biz-tag--ellipsis', '[class*="--ellipsis"]']);
         var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
         if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
-        var numEls = tag.querySelectorAll('.biz-tag--number');
+        var numEls = queryAllFirst(tag, ['.biz-tag--number', '[class*="--number"]']);
         if (numEls && numEls.length > 0) {
           var buf = '';
           for (var j = 0; j < numEls.length; j++) {
+            var nCls = typeof numEls[j].className === 'string' ? numEls[j].className : '';
+            if (nCls.indexOf('--number-cnt') !== -1) continue;
             buf += (numEls[j].textContent || '').trim();
           }
           var parsed = parseDigits(buf);
@@ -366,12 +384,19 @@ const POPCORN_READERS_JS = `
         if (w && w.data && typeof w.data.count === 'number' && Number.isFinite(w.data.count) && w.data.count >= 0) {
           return Math.floor(w.data.count);
         }
+        var tagMatch = String(tag.textContent || '').match(/已得\\s*(\\d+)/);
+        if (tagMatch) {
+          var tp = parseDigits(tagMatch[1]);
+          if (tp !== null) return tp;
+        }
       }
       return null;
     }
     function isDialogHidden(dlg) {
       var dw = dlg && dlg.__wxElement;
-      return !!(dw && dw.data && dw.data.showDetailDialog === false);
+      if (dw && dw.data && dw.data.showDetailDialog === false) return true;
+      if (queryFirst(dlg, ['.screen--fade-out, .screen--slide-down', '[class*="--fade-out"], [class*="--slide-down"]'])) return true;
+      return false;
     }
     function readDialogPopcorn() {
       if (typeof document === 'undefined') return null;
@@ -379,13 +404,17 @@ const POPCORN_READERS_JS = `
       for (var k = 0; k < dlgs.length; k++) {
         var dlg = dlgs[k];
         if (isDialogHidden(dlg)) continue;
-        var dLabel = dlg.querySelector('.biz-dialog--label');
+        var dLabel = queryFirst(dlg, ['.biz-dialog--label', '[class*="--label"]']);
         var dLabelTxt = dLabel ? (dLabel.textContent || '') : '';
         if (dLabelTxt.indexOf('爆米花') !== -1) {
-          var dNum = dlg.querySelector('.biz-dialog--number');
+          var dNum = queryFirst(dlg, ['.biz-dialog--number', '[class*="--number"]']);
           if (dNum) {
             var dp = parseDigits(dNum.textContent || '');
             if (dp !== null) return dp;
+          }
+          if (dLabel && dLabel.nextElementSibling) {
+            var dsp = parseDigits(dLabel.nextElementSibling.textContent || '');
+            if (dsp !== null) return dsp;
           }
         }
         var dw = dlg.__wxElement;
@@ -393,8 +422,17 @@ const POPCORN_READERS_JS = `
             typeof dw.data.count === 'number' && Number.isFinite(dw.data.count) && dw.data.count >= 0) {
           return Math.floor(dw.data.count);
         }
+        var dlgText = dlg.innerText || dlg.textContent || '';
+        var dm = dlgText.match(/今日获得爆米花\\s*(\\d+)/);
+        if (dm) {
+          var dmp = parseDigits(dm[1]);
+          if (dmp !== null) return dmp;
+        }
       }
-      var panels = document.querySelectorAll('.biz-dialog--third-biz-detail-panel, .biz-dialog--label');
+      var panels = queryAllFirst(document, [
+        '.biz-dialog--third-biz-detail-panel, .biz-dialog--label',
+        '[class*="--third-biz-detail-panel"], [class*="--label"]'
+      ]);
       for (var m = 0; m < panels.length; m++) {
         var panel = panels[m];
         var ownerDlg = panel.closest ? panel.closest('wx-third-biz-dialog') : null;
@@ -405,8 +443,9 @@ const POPCORN_READERS_JS = `
           var mp = parseDigits(match[1]);
           if (mp !== null) return mp;
         }
-        if (panel.classList && panel.classList.contains('biz-dialog--label') &&
-            pt.indexOf('今日获得爆米花') !== -1 && panel.nextElementSibling) {
+        var isLabelEl = (panel.classList && panel.classList.contains('biz-dialog--label')) ||
+          (typeof panel.className === 'string' && panel.className.indexOf('--label') !== -1);
+        if (isLabelEl && pt.indexOf('今日获得爆米花') !== -1 && panel.nextElementSibling) {
           var sp = parseDigits(panel.nextElementSibling.textContent || '');
           if (sp !== null) return sp;
         }
@@ -472,10 +511,10 @@ function openPopcornDialogExpression() {
     var target = null;
     for (var i = 0; i < tags.length; i++) {
       var tag = tags[i];
-      var labelEl = tag.querySelector('.biz-tag--ellipsis');
+      var labelEl = queryFirst(tag, ['.biz-tag--ellipsis', '[class*="--ellipsis"]']);
       var labelTxt = labelEl ? (labelEl.textContent || '') : (tag.textContent || '');
       if (labelTxt.indexOf('爆米花') === -1 && labelTxt.indexOf('已得') === -1) continue;
-      target = tag.querySelector('.biz-tag--tag-cnt') || tag;
+      target = queryFirst(tag, ['.biz-tag--tag-cnt', '[class*="--tag-cnt"]']) || tag;
       break;
     }
     if (!target) return { ok: false, reason: 'no-tag' };
@@ -490,17 +529,28 @@ function closePopcornDialogExpression() {
   return `(function(){
     if (typeof document === 'undefined') return { stillOpen: false };
     ${DISPATCH_TAP_JS}
+    function qFirst(root, sels) {
+      if (!root || !root.querySelector) return null;
+      for (var j = 0; j < sels.length; j++) {
+        var el = root.querySelector(sels[j]);
+        if (el) return el;
+      }
+      return null;
+    }
     var dlgs = document.querySelectorAll('wx-third-biz-dialog');
     var openDlg = null;
     for (var i = 0; i < dlgs.length; i++) {
-      var dw = dlgs[i].__wxElement;
+      var d = dlgs[i];
+      var dw = d.__wxElement;
       if (dw && dw.data && dw.data.showDetailDialog === false && !dw.data.showRuleDialog) continue;
-      openDlg = dlgs[i];
+      var hasFlagOpen = !!(dw && dw.data && (dw.data.showDetailDialog === true || dw.data.showRuleDialog));
+      if (!hasFlagOpen && !qFirst(d, ['.screen--mask', '[class*="--mask"]', '.screen--header', '[class*="--header"]', '[class*="--third-biz-detail-panel"]'])) continue;
+      openDlg = d;
       break;
     }
     if (!openDlg) return { stillOpen: false };
-    if (openDlg.querySelector('.screen--fade-out, .screen--slide-down')) return { stillOpen: false };
-    var mask = openDlg.querySelector('.screen--mask') || openDlg.querySelector('.screen--header');
+    if (qFirst(openDlg, ['.screen--fade-out, .screen--slide-down', '[class*="--fade-out"], [class*="--slide-down"]'])) return { stillOpen: false };
+    var mask = qFirst(openDlg, ['.screen--mask', '[class*="--mask"]', '.screen--header', '[class*="--header"]']);
     if (!mask) return { stillOpen: true };
     dispatchTap(mask, 0.1);
     return { stillOpen: true };
@@ -540,7 +590,13 @@ function cycleEpisodesExpression(firstSerial = 2, secondSerial = 1) {
     }
     function readSerialNo() {
       var bd = getBodyData();
-      return (bd && typeof bd.serialNo === 'number' && isFinite(bd.serialNo)) ? Math.floor(bd.serialNo) : null;
+      if (bd && typeof bd.serialNo === 'number' && isFinite(bd.serialNo)) return Math.floor(bd.serialNo);
+      var extCur = document.querySelector('.playlet-drama-ext .current-serialno') || document.querySelector('.playlet-drama-ext');
+      if (extCur) {
+        var m = String(extCur.textContent || '').match(/第\\s*(\\d+)\\s*集/);
+        if (m) return Math.floor(Number(m[1]));
+      }
+      return null;
     }
     function findSerialItem(targetStr) {
       var dlg = document.querySelector('wx-select-drama-dialog');
@@ -549,8 +605,8 @@ function cycleEpisodesExpression(firstSerial = 2, secondSerial = 1) {
       for (var i = 0; i < items.length; i++) {
         var el = items[i];
         var cls = typeof el.className === 'string' ? el.className : '';
-        if (cls.indexOf('drama-dialog--serial-item') === -1) continue;
-        if (cls.indexOf('drama-dialog--serial-item-inner') !== -1) continue;
+        if (cls.indexOf('--serial-item') === -1) continue;
+        if (cls.indexOf('--serial-item-inner') !== -1) continue;
         if ((el.textContent || '').trim() === targetStr) return el;
       }
       return null;
@@ -1556,10 +1612,16 @@ function readDramaInfoExpression() {
     try {
       if (typeof document === 'undefined' || !document.body) return null;
       var d = document.body.__wxElement && document.body.__wxElement.data;
-      if (!d || typeof d !== 'object') return null;
-      var dramaId = d.dramaId !== undefined && d.dramaId !== null ? String(d.dramaId) : '';
-      var srcAppid = d.srcAppid !== undefined && d.srcAppid !== null ? String(d.srcAppid) : '';
-      var serialNo = typeof d.serialNo === 'number' && Number.isFinite(d.serialNo) ? Math.floor(d.serialNo) : null;
+      var dramaId = (d && d.dramaId !== undefined && d.dramaId !== null) ? String(d.dramaId) : '';
+      var srcAppid = (d && d.srcAppid !== undefined && d.srcAppid !== null) ? String(d.srcAppid) : '';
+      var serialNo = (d && typeof d.serialNo === 'number' && Number.isFinite(d.serialNo)) ? Math.floor(d.serialNo) : null;
+      if (serialNo === null) {
+        var extCur = document.querySelector('.playlet-drama-ext .current-serialno') || document.querySelector('.playlet-drama-ext');
+        if (extCur) {
+          var m = String(extCur.textContent || '').match(/第\\s*(\\d+)\\s*集/);
+          if (m) serialNo = Math.floor(Number(m[1]));
+        }
+      }
       if (!dramaId && !srcAppid && serialNo === null) return null;
       return { dramaId: dramaId, srcAppid: srcAppid, serialNo: serialNo };
     } catch (e) { return null; }
@@ -1600,6 +1662,8 @@ function directReportPopcornExpression(opts = {}) {
     var device = (lastBbs && typeof lastBbs.device === 'number') ? lastBbs.device : 2;
     var deviceVersion = (lastBbs && lastBbs.device_version) || (S && S.lastDeviceVersion) || cfg.deviceVersion || 'Windows 11 x64';
     var officialMode = (lastBbs && typeof lastBbs.official_wxa_mode === 'number') ? lastBbs.official_wxa_mode : 0;
+    var isLoggedIn = (lastBbs && typeof lastBbs.is_logged_in === 'boolean') ? lastBbs.is_logged_in :
+      ((lastView && typeof lastView.is_logged_in === 'boolean') ? lastView.is_logged_in : true);
     var srcAppid = cfg.srcAppid || (lastBbs && lastBbs.src_appid) || (lastView && lastView.src_appid) || (launchQ.srcAppid ? String(launchQ.srcAppid) : '');
     var dramaId = cfg.dramaId || (lastBbs && lastBbs.drama_id) || (lastView && lastView.drama_id) || (launchQ.dramaId ? String(launchQ.dramaId) : '');
     var serialNo = (typeof cfg.serialNo === 'number') ? cfg.serialNo : ((lastBbs && typeof lastBbs.serial_no === 'number') ? lastBbs.serial_no : 1);
@@ -1677,7 +1741,7 @@ function directReportPopcornExpression(opts = {}) {
         device: device,
         device_version: deviceVersion,
         official_wxa_mode: officialMode,
-        is_logged_in: true,
+        is_logged_in: isLoggedIn,
         src_appid: srcAppid,
         drama_id: dramaId,
         bbs_auth_code: bbsAuthCode,
@@ -1755,11 +1819,13 @@ function directReportPopcornExpression(opts = {}) {
       device: device,
       device_version: deviceVersion,
       official_wxa_mode: officialMode,
-      is_logged_in: true,
+      is_logged_in: isLoggedIn,
       src_appid: srcAppid,
       drama_id: dramaId,
       source: 10,
-      visited_id: srcAppid + '_' + dramaId + '_' + launchMs,
+      visited_id: (lastView && lastView.visited_id && lastView.drama_id === dramaId && lastView.src_appid === srcAppid)
+        ? String(lastView.visited_id)
+        : (srcAppid + '_' + dramaId + '_' + launchMs),
       duration: cfg.durationSec,
       session_id: sessionId,
       scene: scene,
